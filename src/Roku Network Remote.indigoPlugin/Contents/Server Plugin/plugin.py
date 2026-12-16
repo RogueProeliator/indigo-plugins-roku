@@ -95,7 +95,6 @@ class Plugin(indigo.PluginBase):
         
         Perform any startup tasks here, such as:
         - Verifying Indigo version compatibility
-        - Initializing device states
         - Starting background services
         """
         import sys
@@ -109,11 +108,6 @@ class Plugin(indigo.PluginBase):
         self.logger.info(f"{'Indigo Version:':<30} {indigo.server.version}")
         self.logger.info(f"{'Python Version:':<30} {sys.version.split()[0]}")
         self.logger.info("=" * 72)
-        
-        # Initialize all existing devices to a known state
-        for dev in indigo.devices.iter("self"):
-            self.logger.debug(f"Initializing device: {dev.name}")
-            dev.updateStateOnServer('isPoweredOn', value=False, uiValue='Starting')
         
         self.logger.info("Plugin started successfully")
 
@@ -180,8 +174,8 @@ class Plugin(indigo.PluginBase):
             # Check for and handle property upgrades from old versions
             self._upgrade_device_properties(dev)
             
-            # Update state to indicate we're starting
-            dev.updateStateOnServer('isPoweredOn', value=False, uiValue='Starting')
+            # The device keeps its last known states until the first poll completes. Resetting
+            # isPoweredOn here would fire the user's power triggers on every restart.
             
             # Create device manager instance
             roku_device = RokuDevice(self, dev)
@@ -195,7 +189,7 @@ class Plugin(indigo.PluginBase):
             
         except Exception as e:
             self.logger.error(f"Failed to start communication with {dev.name}: {e}")
-            dev.updateStateOnServer('isPoweredOn', value=False, uiValue='Error')
+            dev.setErrorStateOnServer("failed to start")
 
     def deviceStopComm(self, dev: indigo.Device) -> None:
         """
@@ -213,9 +207,8 @@ class Plugin(indigo.PluginBase):
                 roku_device.stop()
                 del self.managed_devices[dev.id]
             
-            # Update device state
-            dev.setErrorStateOnServer("")
-            dev.updateStateOnServer('isPoweredOn', value=False, uiValue='Disabled')
+            # Clear any error, but leave the states alone so that power triggers do not fire
+            dev.setErrorStateOnServer(None)
             
             self.logger.debug(f"Device {dev.name} communication stopped")
             

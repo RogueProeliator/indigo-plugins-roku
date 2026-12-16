@@ -20,7 +20,7 @@ import threading
 import urllib.parse
 import xml.etree.ElementTree as ET
 from queue import Queue, Empty
-from typing import Optional, Tuple, List, Any, TYPE_CHECKING
+from typing import Optional, Tuple, List, Dict, Set, Any, TYPE_CHECKING
 from dataclasses import dataclass
 from enum import Enum
 
@@ -30,6 +30,29 @@ import indigo
 if TYPE_CHECKING:
     from plugin import Plugin
 # endregion
+
+
+class RokuUnreachableError(Exception):
+    """The Roku could not be found on the network or did not answer."""
+
+
+class RokuHttpError(Exception):
+    """The Roku answered, but refused or could not complete the request."""
+
+    def __init__(self, status_code: int):
+        self.status_code = status_code
+        message = f"HTTP {status_code}"
+        if self.access_refused:
+            message += (
+                " - on the Roku, check that Settings > System > Advanced system settings > "
+                "Control by mobile apps is set to Enabled"
+            )
+        super().__init__(message)
+
+    @property
+    def access_refused(self) -> bool:
+        """True if the Roku is blocking network control."""
+        return self.status_code in (401, 403)
 
 
 class CommandType(Enum):
@@ -48,7 +71,11 @@ class Command:
     """A command to be executed on the Roku device."""
     command_type: CommandType
     payload: Any = None
-    repeat_count: int = 1
+
+    @property
+    def description(self) -> str:
+        """Readable name for log messages."""
+        return self.command_type.value.replace('_', ' ')
 
 
 class RokuDevice:
@@ -69,7 +96,22 @@ class RokuDevice:
     
     ROKU_PORT = 8060
     DEFAULT_TIMEOUT = 5
-    MAX_BAD_CALLS = 5
+
+    # Consecutive failures before the Roku is reported as disconnected. A single missed
+    # request is common on Wi-Fi and must not fire "power turned off" triggers.
+    OFFLINE_THRESHOLD = 3
+
+    # Media states to apply when nothing is known to be playing
+    EMPTY_MEDIA_STATES = [
+        {"key": "mediaPlayerState", "value": "close"},
+        {"key": "mediaPlayerApp", "value": ""},
+        {"key": "mediaPositionSeconds", "value": 0},
+        {"key": "mediaDurationSeconds", "value": 0},
+        {"key": "mediaIsLive", "value": False},
+        {"key": "mediaAudioFormat", "value": ""},
+        {"key": "mediaVideoFormat", "value": ""},
+        {"key": "mediaVideoResolution", "value": ""}
+    ]
 
     def __init__(self, plugin: 'Plugin', device: indigo.Device):
         """
@@ -99,7 +141,13 @@ class RokuDevice:
         # Status tracking
         self.bad_calls = 0
         self.last_update_time: float = 0
-        self._connection_error_logged = False  # Track if we've already logged a connection error
+        self._is_offline = False
+        self._error_shown = False  # True while the device shows an error state in Indigo
+        self._failed_queries: Set[str] = set()  # Queries whose failure was already logged
+
+        # self.device is a copy whose states are not refreshed as we update the server, so
+        # values needed again later are tracked here
+        self._is_tv = False
         
         self.logger.debug(f"RokuDevice initialized for {device.name}")
 
@@ -178,9 +226,20 @@ class RokuDevice:
             elif command.command_type == CommandType.ARBITRARY:
                 self._do_arbitrary_command(command.payload)
                 
+        except RokuUnreachableError as e:
+            # Failed polls are reported once, when the device is marked as disconnected
+            if command.command_type != CommandType.STATUS_UPDATE:
+                self.logger.warning(
+                    f"Could not send {command.description} to {self.device.name}: {e}"
+                )
+        except RokuHttpError as e:
+            self.logger.warning(
+                f"{self.device.name} rejected {command.description}: {e}"
+            )
         except Exception as e:
-            self.logger.error(f"Error executing {command.command_type}: {e}")
-            self._handle_error(e)
+            self.logger.error(
+                f"Error executing {command.description} for {self.device.name}: {e}"
+            )
 
     # endregion
     # ========================================================================
@@ -279,70 +338,73 @@ class RokuDevice:
     # ========================================================================
     def _do_status_update(self) -> None:
         """Execute status update queries."""
-        address = self._get_address()
-        if not address:
+        # Every Roku supports device-info, so without it there is no point in continuing
+        device_info = self._query("device-info")
+        if device_info is None:
             return
-        
-        ip, port = address
-        
-        # Query device info - if this fails, abort the entire update
-        response = self._get(f"http://{ip}:{port}/query/device-info")
-        if not response:
-            # Connection failed - _get already handled logging and state update
-            return
-        
-        # Connection successful - reset error tracking
-        if self._connection_error_logged:
-            self.logger.info(f"Connection restored to {self.device.name}")
-            self._connection_error_logged = False
-        
-        self._parse_device_info(response.text)
-        
-        # Query active app
-        response = self._get(f"http://{ip}:{port}/query/active-app")
-        if response:
-            self._parse_active_app(response.text)
-        
+
+        self._clear_device_error()
+        self._parse_device_info(device_info)
+
+        active_app = self._query("active-app")
+        if active_app is not None:
+            self._parse_active_app(active_app)
+
         # Query TV channel if this is a Roku TV
-        if self.device.states.get("isTV", False):
-            response = self._get(f"http://{ip}:{port}/query/tv-active-channel")
-            if response:
-                self._parse_tv_channel(response.text)
-        
-        # Query media player state
-        response = self._get(f"http://{ip}:{port}/query/media-player")
-        if response:
-            self._parse_media_player(response.text)
-        
+        if self._is_tv:
+            tv_channel = self._query("tv-active-channel")
+            if tv_channel is not None:
+                self._parse_tv_channel(tv_channel)
+
+        media_player = self._query("media-player")
+        if media_player is not None:
+            self._parse_media_player(media_player)
+
         self.last_update_time = time.time()
-        self.bad_calls = 0  # Reset on success
+
+    def _query(self, name: str) -> Optional[str]:
+        """
+        Run a status query.
+
+        A query the Roku rejects is logged once, until that query works again.
+
+        Args:
+            name: Query name, such as 'device-info'
+
+        Returns:
+            The response text, or None if the Roku rejected the query
+
+        Raises:
+            RokuUnreachableError: If the Roku did not answer
+        """
+        try:
+            response = self._get(f"{self._base_url()}/query/{name}")
+        except RokuHttpError as e:
+            # Some models do not support every query; only a blocked query or a missing
+            # device-info needs the user's attention
+            needs_attention = e.access_refused or name == "device-info"
+            if name not in self._failed_queries:
+                self._failed_queries.add(name)
+                log = self.logger.warning if needs_attention else self.logger.debug
+                log(f"{self.device.name} rejected the {name} query: {e}")
+            if name == "device-info":
+                self._show_device_error("access refused" if e.access_refused else "query failed")
+            return None
+
+        self._failed_queries.discard(name)
+        return response.text
 
     def _do_keypress(self, key: str, repeat_count: int) -> None:
         """Execute keypress command."""
-        address = self._get_address()
-        if not address:
-            return
-        
-        ip, port = address
-        
         for i in range(repeat_count):
-            response = self._post(f"http://{ip}:{port}/keypress/{key}")
-            if response and response.status_code == 200:
-                self.logger.debug(f"Keypress {key} sent successfully")
-            else:
-                self.logger.warning(f"Keypress {key} may have failed")
-            
+            self._post(f"{self._base_url()}/keypress/{key}")
+            self.logger.debug(f"Keypress {key} sent successfully")
+
             if i < repeat_count - 1:
                 time.sleep(self.ir_command_pause)
 
     def _do_keyboard_string(self, text: str) -> None:
         """Execute keyboard string command."""
-        address = self._get_address()
-        if not address:
-            return
-        
-        ip, port = address
-        
         # Filter to valid characters - Roku accepts alphanumeric and some punctuation
         # The original plugin filtered to lowercase alphanumeric and space
         validated_text = re.sub(r'[^a-zA-Z\d ]', '', text)
@@ -355,48 +417,22 @@ class RokuDevice:
         
         for char in validated_text:
             encoded_char = urllib.parse.quote(char)
-            response = self._post(f"http://{ip}:{port}/keypress/Lit_{encoded_char}")
-            
-            if not response or response.status_code != 200:
-                self.logger.warning(f"Failed to send character: {char}")
-            
+            self._post(f"{self._base_url()}/keypress/Lit_{encoded_char}")
             time.sleep(self.literal_command_pause)
 
     def _do_launch_app(self, app_id: str) -> None:
         """Execute app launch command."""
-        address = self._get_address()
-        if not address:
-            return
-        
-        ip, port = address
-        
-        response = self._post(f"http://{ip}:{port}/launch/{app_id}")
-        if response and response.status_code == 200:
-            self.logger.info(f"Launched app {app_id}")
-        else:
-            self.logger.warning(f"Failed to launch app {app_id}")
+        self._post(f"{self._base_url()}/launch/{app_id}")
+        self.logger.info(f"Launched app {app_id}")
 
     def _do_tune_channel(self, channel: str) -> None:
         """Execute TV tuner command."""
-        address = self._get_address()
-        if not address:
-            return
-        
-        ip, port = address
-        
-        response = self._post(f"http://{ip}:{port}/launch/tvinput.dtv?ch={channel}")
-        if response and response.status_code == 200:
-            self.logger.info(f"Tuned to channel {channel}")
-        else:
-            self.logger.warning(f"Failed to tune to channel {channel}")
+        self._post(f"{self._base_url()}/launch/tvinput.dtv?ch={channel}")
+        self.logger.info(f"Tuned to channel {channel}")
 
     def _do_download_icons(self, destination: str) -> None:
         """Execute channel icon download command."""
-        address = self._get_address()
-        if not address:
-            return
-        
-        ip, port = address
+        base_url = self._base_url()
         
         # Use default destination if not specified
         if not destination:
@@ -414,7 +450,7 @@ class RokuDevice:
                 self.logger.debug(f"Downloading icon for {name} ({app_id})")
                 
                 response = requests.get(
-                    f"http://{ip}:{port}/query/icon/{app_id}",
+                    f"{base_url}/query/icon/{app_id}",
                     stream=True,
                     timeout=10
                 )
@@ -444,26 +480,17 @@ class RokuDevice:
 
     def _do_arbitrary_command(self, command: str) -> None:
         """Execute arbitrary command."""
-        address = self._get_address()
-        if not address:
-            return
-        
-        ip, port = address
-        
         # Ensure command starts with /
         if not command.startswith('/'):
             command = '/' + command
         
         # Determine if this is a GET (query) or POST (command) based on path
         if '/query/' in command:
-            response = self._get(f"http://{ip}:{port}{command}")
+            response = self._get(f"{self._base_url()}{command}")
         else:
-            response = self._post(f"http://{ip}:{port}{command}")
+            response = self._post(f"{self._base_url()}{command}")
         
-        if response:
-            self.logger.info(f"Arbitrary command result: {response.status_code}")
-        else:
-            self.logger.warning(f"Arbitrary command failed: {command}")
+        self.logger.info(f"Arbitrary command result: {response.status_code}")
 
     # endregion
     # ========================================================================
@@ -484,15 +511,7 @@ class RokuDevice:
         apps = []
         
         try:
-            address = self._get_address()
-            if not address:
-                return apps
-            
-            ip, port = address
-            
-            response = self._get(f"http://{ip}:{port}/query/apps")
-            if not response:
-                return apps
+            response = self._get(f"{self._base_url()}/query/apps")
             
             # Parse XML response
             # Format: <apps><app id="123" version="1.0">App Name</app></apps>
@@ -561,6 +580,7 @@ class RokuDevice:
             is_tv_elem = root.find("is-tv")
             if is_tv_elem is not None:
                 is_tv = is_tv_elem.text == 'true'
+                self._is_tv = is_tv
                 states_to_update.append({
                     "key": "isTV",
                     "value": is_tv
@@ -575,7 +595,7 @@ class RokuDevice:
             
             # Batch update states
             if states_to_update:
-                self.device.updateStatesOnServer(states_to_update)
+                self._update_states(states_to_update)
             
         except ET.ParseError as e:
             self.logger.error(f"Error parsing device-info XML: {e}")
@@ -616,11 +636,11 @@ class RokuDevice:
             
             # Batch update states
             if states_to_update:
-                self.device.updateStatesOnServer(states_to_update)
+                self._update_states(states_to_update)
             
         except ET.ParseError:
             self.logger.debug("Failed to parse active-app response")
-            self.device.updateStatesOnServer([
+            self._update_states([
                 {"key": "activeChannel", "value": "-- error --"},
                 {"key": "screensaverActive", "value": False}
             ])
@@ -648,10 +668,10 @@ class RokuDevice:
                 if number_elem is not None and number_elem.text:
                     channel_number = number_elem.text
             
-            self.device.updateStateOnServer("activeTunerChannel", value=channel_number)
+            self._update_states([{"key": "activeTunerChannel", "value": channel_number}])
             
         except ET.ParseError:
-            self.device.updateStateOnServer("activeTunerChannel", value="-- error --")
+            self._update_states([{"key": "activeTunerChannel", "value": "-- error --"}])
         except Exception as e:
             self.logger.error(f"Error processing TV channel: {e}")
 
@@ -792,21 +812,12 @@ class RokuDevice:
             
             # Batch update states
             if states_to_update:
-                self.device.updateStatesOnServer(states_to_update)
+                self._update_states(states_to_update)
             
         except ET.ParseError:
             self.logger.debug("Failed to parse media-player response")
             # Set default/empty values on parse error
-            self.device.updateStatesOnServer([
-                {"key": "mediaPlayerState", "value": "close"},
-                {"key": "mediaPlayerApp", "value": ""},
-                {"key": "mediaPositionSeconds", "value": 0},
-                {"key": "mediaDurationSeconds", "value": 0},
-                {"key": "mediaIsLive", "value": False},
-                {"key": "mediaAudioFormat", "value": ""},
-                {"key": "mediaVideoFormat", "value": ""},
-                {"key": "mediaVideoResolution", "value": ""}
-            ])
+            self._update_states(self.EMPTY_MEDIA_STATES)
         except Exception as e:
             self.logger.error(f"Error processing media player: {e}")
 
@@ -816,58 +827,44 @@ class RokuDevice:
     # ========================================================================
     # region HTTP Methods
     # ========================================================================
-    def _get(self, url: str) -> Optional[requests.Response]:
-        """
-        Perform HTTP GET request.
-        
-        Args:
-            url: Full URL to request
-            
-        Returns:
-            Response object or None on error
-        """
-        try:
-            self.logger.debug(f"HTTP GET: {url}")
-            response = requests.get(url, timeout=self.DEFAULT_TIMEOUT)
-            return response
-        except requests.exceptions.ConnectionError as e:
-            self._handle_connection_error(e)
-            return None
-        except requests.exceptions.Timeout:
-            self.logger.warning(f"Timeout connecting to {url}")
-            self._handle_error(None)
-            return None
-        except Exception as e:
-            self.logger.error(f"HTTP GET error: {e}")
-            self._handle_error(e)
-            return None
+    def _get(self, url: str) -> requests.Response:
+        """Perform an HTTP GET request; see _request."""
+        return self._request("GET", url)
 
-    def _post(self, url: str, data: str = "") -> Optional[requests.Response]:
+    def _post(self, url: str) -> requests.Response:
+        """Perform an HTTP POST request; see _request."""
+        return self._request("POST", url)
+
+    def _request(self, method: str, url: str) -> requests.Response:
         """
-        Perform HTTP POST request.
-        
+        Perform an HTTP request and track whether the Roku is reachable.
+
         Args:
+            method: HTTP method
             url: Full URL to request
-            data: Optional POST body
-            
+
         Returns:
-            Response object or None on error
+            The successful response
+
+        Raises:
+            RokuUnreachableError: If the Roku did not answer
+            RokuHttpError: If the Roku answered with an error status
         """
+        self.logger.debug(f"HTTP {method}: {url}")
         try:
-            self.logger.debug(f"HTTP POST: {url} | Data: {data}")
-            response = requests.post(url, data=data, timeout=self.DEFAULT_TIMEOUT)
-            return response
-        except requests.exceptions.ConnectionError as e:
-            self._handle_connection_error(e)
-            return None
-        except requests.exceptions.Timeout:
-            self.logger.warning(f"Timeout connecting to {url}")
-            self._handle_error(None)
-            return None
-        except Exception as e:
-            self.logger.error(f"HTTP POST error: {e}")
-            self._handle_error(e)
-            return None
+            response = requests.request(method, url, timeout=self.DEFAULT_TIMEOUT)
+        except requests.exceptions.RequestException as e:
+            self.logger.debug(f"HTTP {method} failed: {e}")
+            self._record_failure()
+            raise RokuUnreachableError("the device may be off or unreachable") from e
+
+        # Any answer, even an error, means the Roku is on the network
+        self._record_success()
+
+        # A Response is falsy for 4xx/5xx statuses, so test ok rather than the response itself
+        if not response.ok:
+            raise RokuHttpError(response.status_code)
+        return response
 
     # endregion
     # ========================================================================
@@ -875,6 +872,21 @@ class RokuDevice:
     # ========================================================================
     # region Address Resolution
     # ========================================================================
+    def _base_url(self) -> str:
+        """
+        Get the root URL of the Roku's control service.
+
+        Raises:
+            RokuUnreachableError: If the Roku's address cannot be determined
+        """
+        address = self._get_address()
+        if not address:
+            self._record_failure()
+            raise RokuUnreachableError(f"{self._address} was not found on the network")
+
+        ip, port = address
+        return f"http://{ip}:{port}"
+
     def _get_address(self) -> Optional[Tuple[str, int]]:
         """
         Get the IP address and port for the Roku device.
@@ -918,7 +930,7 @@ class RokuDevice:
         if ip_address:
             self.logger.debug(f"Found IP address {ip_address} for serial #{serial_number}")
             self._cached_ip = ip_address
-            self.device.updateStateOnServer("lastDiscoveredIPAddress", value=ip_address)
+            self._update_states([{"key": "lastDiscoveredIPAddress", "value": ip_address}])
             return ip_address
         
         # Try last known IP address as fallback
@@ -926,18 +938,6 @@ class RokuDevice:
         if last_known:
             self.logger.debug(f"Using last known IP address: {last_known}")
             return last_known
-        
-        # Only log the IP not found message on first failure
-        if not self._connection_error_logged:
-            self.logger.warning(f"Serial number {serial_number} not found on network")
-            self._connection_error_logged = True
-            
-            # Update device state to indicate disconnected
-            self.device.updateStatesOnServer([
-                {"key": "activeChannel", "value": ""},
-                {"key": "screensaverActive", "value": False},
-                {"key": "isPoweredOn", "value": False, "uiValue": "Disconnected"}
-            ])
         
         return None
 
@@ -962,47 +962,49 @@ class RokuDevice:
     # ========================================================================
     
     # ========================================================================
-    # region Error Handling
+    # region Connection Tracking and Device States
     # ========================================================================
-    def _handle_connection_error(self, error: Exception) -> None:
-        """
-        Handle connection errors (device may be off).
-        
-        Only logs a warning on the first failure - subsequent failures are suppressed
-        until the connection is restored. Sets device to Disconnected state.
-        
-        Args:
-            error: The connection error
-        """
-        # Only log the warning once until connection is restored
-        if not self._connection_error_logged:
-            self.logger.warning(f"Connection error to {self.device.name}: device may be off or unreachable")
-            self._connection_error_logged = True
-        
-        self.logger.debug(f"Failed to contact device {self.device.id}; {error}")
-        
-        # Update device state to indicate disconnected
-        self.device.updateStatesOnServer([
+    def _record_success(self) -> None:
+        """Note that the Roku answered, and recover if it was marked as disconnected."""
+        self.bad_calls = 0
+
+        if self._is_offline:
+            self._is_offline = False
+            self.logger.info(f"Connection restored to {self.device.name}")
+
+    def _record_failure(self) -> None:
+        """Note that the Roku did not answer, and mark it disconnected after repeated failures."""
+        self.bad_calls += 1
+
+        if self.bad_calls < self.OFFLINE_THRESHOLD or self._is_offline:
+            return
+
+        self._is_offline = True
+        self.logger.warning(
+            f"{self.device.name} is not responding; it may be off or unreachable"
+        )
+        self._clear_device_error()
+        self._update_states([
             {"key": "activeChannel", "value": ""},
             {"key": "screensaverActive", "value": False},
             {"key": "isPoweredOn", "value": False, "uiValue": "Disconnected"}
-        ])
-        
-        self.bad_calls += 1
+        ] + self.EMPTY_MEDIA_STATES)
 
-    def _handle_error(self, error: Optional[Exception]) -> None:
-        """
-        Handle general errors.
-        
-        Args:
-            error: The error that occurred
-        """
-        self.bad_calls += 1
-        
-        if self.bad_calls >= self.MAX_BAD_CALLS:
-            self.logger.warning(
-                f"Device {self.device.name} has failed {self.bad_calls} consecutive calls"
-            )
+    def _update_states(self, states: List[Dict[str, Any]]) -> None:
+        """Update device states on the Indigo server."""
+        self.device.updateStatesOnServer(states)
+
+    def _show_device_error(self, message: str) -> None:
+        """Show an error on the device in Indigo without changing its last known states."""
+        if not self._error_shown:
+            self._error_shown = True
+            self.device.setErrorStateOnServer(message)
+
+    def _clear_device_error(self) -> None:
+        """Remove an error shown by _show_device_error."""
+        if self._error_shown:
+            self._error_shown = False
+            self.device.setErrorStateOnServer(None)
 
     def clear_cached_ip(self) -> None:
         """Clear the cached IP address, forcing re-discovery."""
