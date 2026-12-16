@@ -5,25 +5,47 @@ on:
   workflow_dispatch:
     inputs:
       release_num:
-        description: 'Version Number'
-        default: ''
+        description: 'Version tag, such as v2026.4.1 (must match Info.plist)'
+        type: string
         required: true
       is_prerelease:
         description: 'Pre-Release?'
+        type: boolean
         default: false
         required: true
+
+permissions:
+  contents: write
 
 jobs:
   createrelease:
     runs-on: ubuntu-latest
     
     steps:
-    - uses: actions/checkout@v1
-      with:
-        submodules: recursive
+    - uses: actions/checkout@v6
 
-    - name: Install Zip Archiver
-      uses: montudor/action-zip@v1
+    # Same Python and requests versions as Indigo 2025.1
+    - uses: actions/setup-python@v6
+      with:
+        python-version: '3.11'
+
+    # Pre-release tags may have a suffix, such as v2026.4.1-beta1
+    - name: Check Version
+      env:
+        RELEASE_NUM: ${{ inputs.release_num }}
+      run: |
+        version=$(python3 -c "import plistlib; print(plistlib.load(open('src/Roku Network Remote.indigoPlugin/Contents/Info.plist', 'rb'))['PluginVersion'])")
+        if [[ "$RELEASE_NUM" != "v$version" && "$RELEASE_NUM" != "v$version"-* ]]; then
+          echo "::error::Release $RELEASE_NUM does not match PluginVersion $version in Info.plist"
+          exit 1
+        fi
+
+    - name: Run Tests
+      env:
+        PYTHONDONTWRITEBYTECODE: '1'
+      run: |
+        python3 -m pip install requests==2.31.0
+        python3 -m unittest
 
     - name: Zip Plugin Artifact
       run: zip -qq -r "Roku Network Remote.indigoPlugin.zip" "Roku Network Remote.indigoPlugin"
@@ -31,7 +53,8 @@ jobs:
   
     - uses: ncipollo/release-action@v1
       with:
-        tag: ${{ github.event.inputs.release_num }}
+        tag: ${{ inputs.release_num }}
+        commit: ${{ github.sha }}
         artifacts: "src/Roku Network Remote.indigoPlugin.zip"
         body: "Release"
-        prerelease: ${{ github.event.inputs.is_prerelease }}
+        prerelease: ${{ inputs.is_prerelease }}

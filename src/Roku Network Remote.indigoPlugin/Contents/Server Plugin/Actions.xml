@@ -56,7 +56,7 @@
 				<Label>Text to Send:</Label>
 			</Field>
 			<Field id="sendTextSubInstructions" type="label" fontSize="small">
-				<Label>Any string with alphanumerical characters may be sent to the Roku as if they were typed in via the mobile app.</Label>
+				<Label>The text is sent to the Roku as if typed in via the mobile app, and may include punctuation and accented letters. Variable and device state substitutions are supported, such as %%v:12345%% and %%d:12345:stateId%%.</Label>
 			</Field>
 		</ConfigUI>
 	</Action>
@@ -71,6 +71,12 @@
 				<Label>Application:</Label>
 				<List class="self" filter="" method="retrieve_roku_apps" />
 			</Field>
+			<Field id="customAppId" type="textfield">
+				<Label>Or Application ID:</Label>
+			</Field>
+			<Field id="customAppIdInstructions" type="label" fontSize="small" alignWithControl="true">
+				<Label>Leave blank to use the application selected above. Variable and device state substitutions are supported, such as %%v:12345%%.</Label>
+			</Field>
 		</ConfigUI>
 	</Action>
 	
@@ -82,7 +88,7 @@
 				<Label>Channel:</Label>
 			</Field>
 			<Field id="setTunerSubInstructions" type="label" fontSize="small">
-				<Label>Allows tuning the TV channel on a RokuTV device to a particular channel. Should be in numerical format and digital stations such as 1.1 are supported.</Label>
+				<Label>Allows tuning the TV channel on a RokuTV device to a particular channel. Should be in numerical format and digital stations such as 1.1 are supported. Variable and device state substitutions are supported, such as %%v:12345%%.</Label>
 			</Field>
 		</ConfigUI>
 	</Action>
@@ -102,6 +108,19 @@
 			</Field>
 			<Field type="textfield" id="destinationOverride">
 				<Label>Override Save Destination:</Label>
+			</Field>
+		</ConfigUI>
+	</Action>
+	
+	<Action id="sendArbitraryCommand" uiPath="DeviceActions" deviceFilter="self">
+		<Name>Send Arbitrary Command to Roku</Name>
+		<CallbackMethod>execute_action</CallbackMethod>
+		<ConfigUI>
+			<Field id="commandToSend" type="textfield">
+				<Label>Command:</Label>
+			</Field>
+			<Field id="commandToSendInstructions" type="label" fontSize="small" alignWithControl="true">
+				<Label>Sends any External Control Protocol command, such as /keypress/Home or /query/device-info. The response to a query is shown in the Event Log. Variable and device state substitutions are supported, such as %%v:12345%%.</Label>
 			</Field>
 		</ConfigUI>
 	</Action>

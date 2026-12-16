@@ -15,8 +15,11 @@ Rewritten for Indigo 2025.1 without RPFramework dependency.
 
 # region Python Imports
 import logging
+import os
+import re
+import sys
 import time
-from typing import Dict, Optional, Tuple, List
+from typing import Dict, Tuple, List
 
 import indigo
 
@@ -29,10 +32,22 @@ LOG_FORMAT = '%(asctime)s.%(msecs)03d\t%(levelname)-10s\t%(name)s.%(funcName)-28
 
 # Debug level mapping from plugin prefs to Python logging levels
 DEBUG_LEVEL_MAP = {
-    "0": logging.WARNING,  # Off = minimal logging
-    "1": logging.INFO,     # Low = info level
-    "2": logging.DEBUG     # High = debug level
+    "0": logging.INFO,   # Off = normal messages, warnings and errors
+    "2": logging.DEBUG   # On = everything
 }
+
+# Settings used by each action
+ACTION_FIELDS = {
+    "remoteButtonToRoku": ("buttonSelect", "repeatCount"),
+    "sendKeyboardString": ("rokuKeyboardText",),
+    "launchChannel": ("rokuAppId", "customAppId"),
+    "tuneToStation": ("rokuTVChannel",),
+    "downloadChannelIcons": ("destinationOverride",),
+    "sendArbitraryCommand": ("commandToSend",)
+}
+
+# Settings that may contain variable (%%v:ID%%) and device state (%%d:ID:state%%) markup
+SUBSTITUTION_FIELDS = ("rokuKeyboardText", "customAppId", "rokuTVChannel", "commandToSend")
 # endregion
 
 
@@ -60,13 +75,13 @@ class Plugin(indigo.PluginBase):
         """
         super().__init__(plugin_id, plugin_display_name, plugin_version, plugin_prefs)
         
-        # Initialization flags
-        self.plugin_is_initializing = True
-        self.plugin_is_shutting_down = False
-        
         # Configure logging
         debug_level_str = str(plugin_prefs.get('debugLevel', '0'))
-        self.debug_level = DEBUG_LEVEL_MAP.get(debug_level_str, logging.WARNING)
+        if debug_level_str not in DEBUG_LEVEL_MAP:
+            # The former "Low" level logged the same messages that "Off" does now
+            debug_level_str = "0"
+            self.pluginPrefs['debugLevel'] = debug_level_str
+        self.debug_level = DEBUG_LEVEL_MAP[debug_level_str]
 
         self.plugin_file_handler.setFormatter(
             logging.Formatter(fmt=LOG_FORMAT, datefmt='%Y-%m-%d %H:%M:%S')
@@ -78,10 +93,8 @@ class Plugin(indigo.PluginBase):
         
         # UPnP discovery
         self.discovery = RokuDiscovery(self.logger)
-        self.enumerated_roku_devices: List = []
         
         self.logger.debug("Plugin __init__ complete")
-        self.plugin_is_initializing = False
 
     # endregion
     # ========================================================================
@@ -95,11 +108,8 @@ class Plugin(indigo.PluginBase):
         
         Perform any startup tasks here, such as:
         - Verifying Indigo version compatibility
-        - Initializing device states
         - Starting background services
         """
-        import sys
-        
         # Log startup banner
         self.logger.info(f"{'=' * 28} Initializing Plugin {'=' * 28}")
         self.logger.info(f"{'Plugin Name:':<30} {self.pluginDisplayName}")
@@ -110,11 +120,6 @@ class Plugin(indigo.PluginBase):
         self.logger.info(f"{'Python Version:':<30} {sys.version.split()[0]}")
         self.logger.info("=" * 72)
         
-        # Initialize all existing devices to a known state
-        for dev in indigo.devices.iter("self"):
-            self.logger.debug(f"Initializing device: {dev.name}")
-            dev.updateStateOnServer('isPoweredOn', value=False, uiValue='Starting')
-        
         self.logger.info("Plugin started successfully")
 
     def shutdown(self) -> None:
@@ -124,10 +129,13 @@ class Plugin(indigo.PluginBase):
         Clean up any resources, stop threads, etc.
         """
         self.logger.info("Plugin shutting down...")
-        self.plugin_is_shutting_down = True
         
-        # Stop all device threads
-        for dev_id, roku_device in self.managed_devices.items():
+        # Tell all device threads to stop first, so that the waits below overlap
+        roku_devices = list(self.managed_devices.items())
+        for _dev_id, roku_device in roku_devices:
+            roku_device.request_stop()
+        
+        for dev_id, roku_device in roku_devices:
             try:
                 roku_device.stop()
             except Exception as e:
@@ -180,22 +188,26 @@ class Plugin(indigo.PluginBase):
             # Check for and handle property upgrades from old versions
             self._upgrade_device_properties(dev)
             
-            # Update state to indicate we're starting
-            dev.updateStateOnServer('isPoweredOn', value=False, uiValue='Starting')
+            # Add any states that are new in this version, before the device thread updates them
+            dev.stateListOrDisplayStateIdChanged()
+            
+            # The device keeps its last known states until the first poll completes. Resetting
+            # isPoweredOn here would fire the user's power triggers on every restart.
+            
+            # Make sure that two threads never control the same Roku
+            if dev.id in self.managed_devices:
+                self.managed_devices.pop(dev.id).stop()
             
             # Create device manager instance
             roku_device = RokuDevice(self, dev)
             self.managed_devices[dev.id] = roku_device
             roku_device.start()
             
-            # Trigger state list refresh if needed
-            dev.stateListOrDisplayStateIdChanged()
-            
             self.logger.debug(f"Device {dev.name} communication started")
             
         except Exception as e:
             self.logger.error(f"Failed to start communication with {dev.name}: {e}")
-            dev.updateStateOnServer('isPoweredOn', value=False, uiValue='Error')
+            dev.setErrorStateOnServer("failed to start")
 
     def deviceStopComm(self, dev: indigo.Device) -> None:
         """
@@ -213,9 +225,8 @@ class Plugin(indigo.PluginBase):
                 roku_device.stop()
                 del self.managed_devices[dev.id]
             
-            # Update device state
-            dev.setErrorStateOnServer("")
-            dev.updateStateOnServer('isPoweredOn', value=False, uiValue='Disabled')
+            # Clear any error, but leave the states alone so that power triggers do not fire
+            dev.setErrorStateOnServer(None)
             
             self.logger.debug(f"Device {dev.name} communication stopped")
             
@@ -293,7 +304,6 @@ class Plugin(indigo.PluginBase):
             caller_waiting_for_result: Whether caller is waiting for result
         """
         action_id = action.pluginTypeId
-        props = action.props
         
         self.logger.debug(f"Executing action {action_id} on {dev.name}")
         
@@ -303,31 +313,41 @@ class Plugin(indigo.PluginBase):
         
         roku_device = self.managed_devices[dev.id]
         
+        # Check the settings here as well as in the dialog, because actions run from scripts
+        # skip the dialog, and a variable's value is only known now
+        settings = self._get_action_settings(action_id, action.props)
+        errors = self._get_substitution_errors(settings)
+        if not errors:
+            for field_id in SUBSTITUTION_FIELDS:
+                if field_id in settings:
+                    settings[field_id] = self.substitute(settings[field_id])
+            errors = self._get_action_errors(action_id, settings)
+        if errors:
+            self.logger.error(
+                f"Action {action_id} was not sent to {dev.name}: {'; '.join(errors.values())}"
+            )
+            return
+        
         try:
             if action_id == "remoteButtonToRoku":
-                button = props.get("buttonSelect", "")
-                repeat_count = int(props.get("repeatCount", "") or "1")
-                roku_device.send_keypress(button, repeat_count)
+                repeat_count = int(settings["repeatCount"] or "1")
+                roku_device.send_keypress(settings["buttonSelect"], repeat_count)
                 
             elif action_id == "sendKeyboardString":
-                text = props.get("rokuKeyboardText", "")
-                roku_device.send_keyboard_string(text)
+                roku_device.send_keyboard_string(settings["rokuKeyboardText"])
                 
             elif action_id == "launchChannel":
-                app_id = props.get("rokuAppId", "")
+                app_id = settings["customAppId"].strip() or settings["rokuAppId"].strip()
                 roku_device.launch_app(app_id)
                 
             elif action_id == "tuneToStation":
-                channel = props.get("rokuTVChannel", "")
-                roku_device.tune_channel(channel)
+                roku_device.tune_channel(settings["rokuTVChannel"].strip())
                 
             elif action_id == "downloadChannelIcons":
-                destination = props.get("destinationOverride", "")
-                roku_device.download_channel_icons(destination)
+                roku_device.download_channel_icons(settings["destinationOverride"])
                 
             elif action_id == "sendArbitraryCommand":
-                command = props.get("commandToSend", "")
-                roku_device.send_arbitrary_command(command)
+                roku_device.send_arbitrary_command(settings["commandToSend"].strip())
                 
             else:
                 self.logger.warning(f"Unknown action: {action_id}")
@@ -360,6 +380,11 @@ class Plugin(indigo.PluginBase):
         http_address = values_dict.get("httpAddress", "").strip()
         if not http_address:
             errors_dict["httpAddress"] = "Please enter an IP address or select a device"
+        elif any(char.isspace() for char in http_address):
+            errors_dict["httpAddress"] = "The address may not contain spaces"
+        elif "." in http_address and http_address.replace(".", "").isdigit() \
+                and not RokuDevice.is_valid_ip(http_address):
+            errors_dict["httpAddress"] = "Please enter a valid IP address, such as 192.168.1.50"
         
         # Validate update interval
         try:
@@ -389,10 +414,123 @@ class Plugin(indigo.PluginBase):
             errors_dict["showAlertText"] = "Please correct the highlighted errors."
             return False, values_dict, errors_dict
         
-        # Set the address field for display
+        # Save the address without stray spaces, and copy it to the address field for display
+        values_dict["httpAddress"] = http_address
         values_dict["address"] = http_address
         
         return True, values_dict
+
+    def validateActionConfigUi(self, values_dict: indigo.Dict,
+                               type_id: str, dev_id: int) -> Tuple[bool, indigo.Dict]:
+        """
+        Validate action configuration.
+        
+        Args:
+            values_dict: Dialog values
+            type_id: Action type ID
+            dev_id: ID of the device the action is for
+            
+        Returns:
+            Tuple of (valid, values_dict) or (False, values_dict, errors_dict)
+        """
+        settings = self._get_action_settings(type_id, values_dict)
+        errors = self._get_substitution_errors(settings)
+        for field_id, message in self._get_action_errors(type_id, settings).items():
+            # The value of a field with markup is not known until the action runs
+            if "%%" not in settings[field_id]:
+                errors[field_id] = message
+        
+        if not errors:
+            return True, values_dict
+        
+        errors_dict = indigo.Dict()
+        for field_id, message in errors.items():
+            errors_dict[field_id] = message
+        errors_dict["showAlertText"] = "Please correct the highlighted errors."
+        return False, values_dict, errors_dict
+
+    @staticmethod
+    def _get_action_settings(action_id: str, props: indigo.Dict) -> Dict[str, str]:
+        """
+        Get the settings of an action as text.
+        
+        Args:
+            action_id: Action type ID
+            props: Action properties or dialog values; scripts may leave some out, or pass
+                numbers rather than text
+            
+        Returns:
+            Dictionary of field IDs to values, with a blank value for any missing field
+        """
+        return {
+            field_id: str(props.get(field_id, ""))
+            for field_id in ACTION_FIELDS.get(action_id, ())
+        }
+
+    def _get_substitution_errors(self, settings: Dict[str, str]) -> Dict[str, str]:
+        """
+        Check the variable and device state markup in an action's settings.
+        
+        Args:
+            settings: The action's settings
+            
+        Returns:
+            Dictionary of field IDs to error messages, empty if the markup is valid
+        """
+        errors = {}
+        for field_id in SUBSTITUTION_FIELDS:
+            if "%%" in settings.get(field_id, ""):
+                is_valid, message = self.substitute(settings[field_id], validateOnly=True)
+                if not is_valid:
+                    errors[field_id] = message or "The substitution is not valid"
+        return errors
+
+    @staticmethod
+    def _get_action_errors(action_id: str, settings: Dict[str, str]) -> Dict[str, str]:
+        """
+        Check the settings of an action.
+        
+        Args:
+            action_id: Action type ID
+            settings: The action's settings
+            
+        Returns:
+            Dictionary of field IDs to error messages, empty if the settings are valid
+        """
+        errors = {}
+        
+        if action_id == "remoteButtonToRoku":
+            if not settings["buttonSelect"].strip():
+                errors["buttonSelect"] = "Please select a button"
+            
+            # Blank means once
+            repeat_count = settings["repeatCount"].strip() or "1"
+            if not repeat_count.isdecimal() or int(repeat_count) < 1:
+                errors["repeatCount"] = "Times to send must be a whole number of 1 or more"
+                
+        elif action_id == "sendKeyboardString":
+            # A space is valid text to send
+            if not settings["rokuKeyboardText"]:
+                errors["rokuKeyboardText"] = "Please enter the text to send"
+                
+        elif action_id == "launchChannel":
+            if not settings["rokuAppId"].strip() and not settings["customAppId"].strip():
+                errors["rokuAppId"] = "Please select an application or enter its ID"
+                
+        elif action_id == "tuneToStation":
+            if not re.fullmatch(r'\d+([.-]\d+)?', settings["rokuTVChannel"].strip()):
+                errors["rokuTVChannel"] = "Please enter a channel number, such as 5 or 5.1"
+                
+        elif action_id == "downloadChannelIcons":
+            destination = settings["destinationOverride"].strip()
+            if destination and not os.path.isdir(os.path.expanduser(destination)):
+                errors["destinationOverride"] = "This folder does not exist on the Indigo server"
+                
+        elif action_id == "sendArbitraryCommand":
+            if not settings["commandToSend"].strip():
+                errors["commandToSend"] = "Please enter the command to send"
+        
+        return errors
 
     def validatePrefsConfigUi(self, values_dict: indigo.Dict) -> Tuple[bool, indigo.Dict]:
         """
@@ -418,7 +556,7 @@ class Plugin(indigo.PluginBase):
         if not user_cancelled:
             # Update debug level
             debug_level_str = str(values_dict.get('debugLevel', '0'))
-            self.debug_level = DEBUG_LEVEL_MAP.get(debug_level_str, logging.WARNING)
+            self.debug_level = DEBUG_LEVEL_MAP.get(debug_level_str, logging.INFO)
             self.indigo_log_handler.setLevel(self.debug_level)
             
             self.logger.info("Plugin preferences saved")
@@ -447,13 +585,13 @@ class Plugin(indigo.PluginBase):
         
         try:
             # Perform UPnP discovery
-            self.enumerated_roku_devices = self.discovery.discover_devices(timeout=5)
+            discovered_devices = self.discovery.discover_devices(timeout=5)
             
             # Add manual entry option (use placeholder ID - Indigo requires non-empty IDs)
             menu_items.append(("MANUAL_ENTRY", "-- Manual Entry Below --"))
             
             # Add discovered devices
-            for roku_device in self.enumerated_roku_devices:
+            for roku_device in discovered_devices:
                 serial = roku_device.serial_number
                 ip = roku_device.ip_address
                 menu_items.append((serial, f"Serial #{serial} (Currently {ip})"))
@@ -519,11 +657,16 @@ class Plugin(indigo.PluginBase):
                 roku_device = self.managed_devices[target_id]
                 apps = roku_device.get_app_list()
                 
-                for app_id, version, name in apps:
+                for app_id, _version, name in apps:
                     app_list.append((app_id, name))
                 
+                # Keep the current selection even if the Roku no longer lists it
+                selected_id = values_dict.get("rokuAppId", "") if values_dict else ""
+                if selected_id and not any(selected_id == app_id for app_id, _name in app_list):
+                    app_list.append((selected_id, f"Application {selected_id}"))
+                
                 # Sort by name
-                app_list.sort(key=lambda x: x[1])
+                app_list.sort(key=lambda x: x[1].lower())
                 
         except Exception as e:
             self.logger.error(f"Error retrieving Roku apps: {e}")
@@ -580,7 +723,7 @@ class Plugin(indigo.PluginBase):
     def toggle_debug_enabled(self) -> None:
         """Toggle debug logging on/off."""
         if self.debug_level == logging.DEBUG:
-            self.debug_level = logging.WARNING
+            self.debug_level = logging.INFO
             self.indigo_log_handler.setLevel(self.debug_level)
             self.pluginPrefs["debugLevel"] = "0"
             indigo.server.log("Debug logging disabled")
@@ -691,27 +834,9 @@ class Plugin(indigo.PluginBase):
         if update_interval <= 0:
             return False  # Polling disabled
         
-        # Check time since last update
-        elapsed = time.time() - roku_device.last_update_time
+        # Check time since the last attempt finished
+        elapsed = time.monotonic() - roku_device.last_update_time
         return elapsed >= update_interval
-
-    @staticmethod
-    def is_ip_v4_valid(address: str) -> bool:
-        """
-        Check if address is a valid IPv4 address.
-        
-        Args:
-            address: Address string to check
-            
-        Returns:
-            True if valid IPv4 address
-        """
-        import re
-        pattern = r'^(\d{1,3}\.){3}\d{1,3}$'
-        if re.match(pattern, address):
-            parts = address.split('.')
-            return all(0 <= int(part) <= 255 for part in parts)
-        return False
 
     # endregion
     # ========================================================================

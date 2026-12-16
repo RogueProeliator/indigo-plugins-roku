@@ -2,9 +2,30 @@
 
 Control your Roku streaming devices and Roku TVs from Indigo Home Automation.
 
-## Version 2025.1.0
+## Version 2026.4.1
 
-This is a complete rewrite of the Roku Network Remote plugin for Indigo 2025.1, removing the dependency on RPFramework and bringing the codebase inline with modern Indigo plugin standards.
+### New
+
+- Current App ID state, which matches the channel icon file names, and a Power Mode state
+- Punctuation and accented letters in text sent to the Roku
+- Variable and device state substitutions in the text, channel, app ID and command of an action
+- Launching an app by its ID, and an action for sending arbitrary commands
+- TV inputs in the list of apps, and hostnames as a device address
+
+### Changed
+
+- Restarting the plugin or a device no longer turns Is Powered On off. A Roku that stops answering is shown as disconnected after three failed attempts rather than one.
+- Debug logging is now either Off or On. Off shows normal messages; the former Low setting becomes Off.
+- Actions with missing or invalid settings are reported and not sent.
+
+### Fixed
+
+- Channel icons are saved to the current Control Page images folder
+- A Roku that refuses network control is reported, along with how to allow it
+- Commands are no longer delayed while a Roku is offline
+- A Roku that is selected by serial number is found again when its IP address changes
+
+Version 2025 was a complete rewrite that removed the dependency on RPFramework.
 
 ## Features
 
@@ -19,13 +40,24 @@ This is a complete rewrite of the Roku Network Remote plugin for Indigo 2025.1, 
 ## Requirements
 
 - Indigo 2025.1 or later
-- Python 3.10+ (included with Indigo)
+- Python 3.11 or later (included with Indigo)
 - Network access to Roku device(s)
+- On each Roku, Settings > System > Advanced system settings > Control by mobile apps set to Enabled
 
 ## API Reference
 
 This plugin uses Roku's External Control Protocol (ECP):
 https://developer.roku.com/docs/developer-program/debugging/external-control-api.md
+
+## Development
+
+The tests use a simulated Roku, so neither Indigo nor a Roku is needed. Run them from the repository root with the Python that Indigo uses:
+
+```
+python3 -m unittest
+```
+
+To publish a release, set `PluginVersion` and `CFBundleVersion` in `Info.plist` and the version above, then run the "Release for Indigo" workflow with the version number preceded by `v`, such as `v2026.4.1`.
 
 ## Support
 
@@ -35,7 +67,7 @@ https://developer.roku.com/docs/developer-program/debugging/external-control-api
 
 ## License
 
-MIT License - See LICENSE.txt for details.
+MIT License - See LICENSE for details.
 
 ## Credits
 
