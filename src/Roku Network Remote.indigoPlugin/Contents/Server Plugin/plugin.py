@@ -665,11 +665,16 @@ class Plugin(indigo.PluginBase):
                 roku_device = self.managed_devices[target_id]
                 apps = roku_device.get_app_list()
                 
-                for app_id, version, name in apps:
+                for app_id, _version, name in apps:
                     app_list.append((app_id, name))
                 
+                # Keep the current selection even if the Roku no longer lists it
+                selected_id = values_dict.get("rokuAppId", "") if values_dict else ""
+                if selected_id and not any(selected_id == app_id for app_id, _name in app_list):
+                    app_list.append((selected_id, f"Application {selected_id}"))
+                
                 # Sort by name
-                app_list.sort(key=lambda x: x[1])
+                app_list.sort(key=lambda x: x[1].lower())
                 
         except Exception as e:
             self.logger.error(f"Error retrieving Roku apps: {e}")

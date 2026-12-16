@@ -170,6 +170,10 @@ class RokuDevice:
         # values needed again later are tracked here
         self._is_tv = False
         
+        # Last app list received, for use in dialogs while the Roku is asleep
+        self._app_list: List[Tuple[str, str, str]] = []
+        self._app_list_requested = False
+        
         self.logger.debug(f"RokuDevice initialized for {device.name}")
 
     # ========================================================================
@@ -395,6 +399,13 @@ class RokuDevice:
         if media_player is not None:
             self._parse_media_player(media_player)
 
+        # Get the app list once, so that it is available if the Roku is asleep later
+        if not self._app_list_requested:
+            app_list = self._query("apps")
+            self._app_list_requested = True
+            if app_list is not None:
+                self._parse_app_list(app_list)
+
     def _query(self, name: str) -> Optional[str]:
         """
         Run a status query.
@@ -526,7 +537,7 @@ class RokuDevice:
     # ========================================================================
     def get_app_list(self) -> List[Tuple[str, str, str]]:
         """
-        Get list of installed apps.
+        Get list of installed apps, or the last known list if the Roku does not answer.
         
         This method is synchronous and should be called from a concurrent thread
         when used for action callbacks.
@@ -536,26 +547,37 @@ class RokuDevice:
         """
         try:
             return self._fetch_app_list()
-        except RokuUnreachableError as e:
+        except (RokuUnreachableError, RokuHttpError) as e:
             self.logger.warning(f"Could not get the app list from {self.device.name}: {e}")
         except Exception as e:
             self.logger.error(f"Error retrieving app list from {self.device.name}: {e}")
         
-        return []
+        if self._app_list:
+            self.logger.info(f"Using the last known app list for {self.device.name}")
+        return self._app_list
 
     def _fetch_app_list(self) -> List[Tuple[str, str, str]]:
         """
-        Request and parse the list of installed apps.
+        Request the list of installed apps.
         
         Returns:
             List of (app_id, version, name) tuples
         """
         response = self._get(f"{self._base_url()}/query/apps")
+        self._parse_app_list(response.text)
+        return self._app_list
+
+    def _parse_app_list(self, xml_text: str) -> None:
+        """
+        Parse app list response and save it for later use.
         
+        Args:
+            xml_text: XML response from /query/apps
+        """
         # Format: <apps><app id="123" type="appl" version="1.0">App Name</app></apps>
         # TV inputs are listed as well, with IDs such as tvinput.hdmi1
-        root = ET.fromstring(response.content)
-        return [
+        root = ET.fromstring(xml_text)
+        self._app_list = [
             (app.get("id"), app.get("version", ""), (app.text or "").strip() or app.get("id"))
             for app in root.iter("app")
             if app.get("id")
