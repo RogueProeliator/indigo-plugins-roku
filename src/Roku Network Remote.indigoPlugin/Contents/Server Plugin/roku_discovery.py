@@ -11,6 +11,7 @@ their serial number.
 # region Python Imports
 import re
 import socket
+import threading
 import time
 from dataclasses import dataclass
 from typing import Optional, List, Dict, Tuple
@@ -49,6 +50,10 @@ class RokuDiscovery:
     # Default timeouts
     DEFAULT_TIMEOUT = 5.0
     CACHE_TIMEOUT = 300  # 5 minutes
+    
+    # UDP messages can be lost, so the search request is sent more than once
+    SEARCH_REQUEST_COUNT = 3
+    SEARCH_REQUEST_INTERVAL = 0.5
 
     def __init__(self, logger: logging.Logger):
         """
@@ -59,9 +64,11 @@ class RokuDiscovery:
         """
         self.logger = logger
         
-        # Cache for discovered devices
+        # Cache for discovered devices. Each device thread and the configuration dialogs use
+        # this object, so only one search runs at a time.
+        self._search_lock = threading.Lock()
         self._cache: Dict[str, RokuInfo] = {}
-        self._cache_time: float = 0
+        self._cache_time: float = float('-inf')  # time.monotonic() of the last search
 
     def discover_devices(self, timeout: float = DEFAULT_TIMEOUT) -> List[RokuInfo]:
         """
@@ -73,63 +80,63 @@ class RokuDiscovery:
         Returns:
             List of RokuInfo objects for discovered devices
         """
-        devices: List[RokuInfo] = []
+        with self._search_lock:
+            return self._search(timeout)
+
+    def _search(self, timeout: float) -> List[RokuInfo]:
+        """
+        Search the network and update the cache; the caller must hold the search lock.
         
-        # Build M-SEARCH request
-        search_request = self._build_search_request()
+        Args:
+            timeout: How long to wait for responses (seconds)
+            
+        Returns:
+            List of RokuInfo objects for discovered devices
+        """
+        devices: Dict[str, RokuInfo] = {}
+        search_request = self._build_search_request().encode('utf-8')
         
-        sock = None
         try:
-            # Create UDP socket
-            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            sock.settimeout(timeout)
-            
-            # Send multicast search request
-            self.logger.debug(f"Sending SSDP search for {self.ROKU_URN}")
-            sock.sendto(
-                search_request.encode('utf-8'),
-                (self.SSDP_ADDR, self.SSDP_PORT)
-            )
-            
-            # Collect responses
-            start_time = time.time()
-            while time.time() - start_time < timeout:
-                try:
-                    response, addr = sock.recvfrom(4096)
-                    response_text = response.decode('utf-8', errors='ignore')
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP) as sock:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                self.logger.debug(f"Sending SSDP search for {self.ROKU_URN}")
+                
+                now = time.monotonic()
+                deadline = now + timeout
+                next_request_time = now
+                requests_left = self.SEARCH_REQUEST_COUNT
+                
+                while now < deadline:
+                    if requests_left and now >= next_request_time:
+                        sock.sendto(search_request, (self.SSDP_ADDR, self.SSDP_PORT))
+                        requests_left -= 1
+                        next_request_time = now + self.SEARCH_REQUEST_INTERVAL
                     
-                    self.logger.debug(f"SSDP response from {addr[0]}")
-                    
-                    # Parse the response
-                    roku_info = self._parse_response(response_text)
-                    if roku_info:
-                        # Check for duplicate
-                        if not any(d.serial_number == roku_info.serial_number for d in devices):
-                            devices.append(roku_info)
+                    # Wait for a response until it is time to repeat the request or finish
+                    wait_until = min(deadline, next_request_time) if requests_left else deadline
+                    sock.settimeout(max(wait_until - time.monotonic(), 0.01))
+                    try:
+                        response, addr = sock.recvfrom(4096)
+                    except socket.timeout:
+                        pass
+                    else:
+                        self.logger.debug(f"SSDP response from {addr[0]}")
+                        roku_info = self._parse_response(response.decode('utf-8', errors='ignore'))
+                        if roku_info and roku_info.serial_number not in devices:
+                            devices[roku_info.serial_number] = roku_info
                             self.logger.debug(
                                 f"Found Roku: {roku_info.serial_number} at {roku_info.ip_address}"
                             )
-                            
-                except socket.timeout:
-                    break
-                except Exception as e:
-                    self.logger.debug(f"Error receiving SSDP response: {e}")
-                    continue
-            
-        except Exception as e:
+                    
+                    now = time.monotonic()
+                    
+        except OSError as e:
             self.logger.error(f"SSDP discovery error: {e}")
-        finally:
-            if sock:
-                try:
-                    sock.close()
-                except:
-                    pass
         
-        # Update cache
-        self._update_cache(devices)
+        self._cache = devices
+        self._cache_time = time.monotonic()
         
-        return devices
+        return list(devices.values())
 
     def resolve_serial_to_ip(self, serial_number: str) -> Optional[str]:
         """
@@ -143,24 +150,21 @@ class RokuDiscovery:
         Returns:
             IP address string, or None if not found
         """
-        # Check cache first
-        if self._is_cache_valid():
-            if serial_number in self._cache:
-                cached = self._cache[serial_number]
-                self.logger.debug(f"Using cached IP for {serial_number}: {cached.ip_address}")
-                return cached.ip_address
+        request_time = time.monotonic()
+        device = self._get_cached(serial_number)
         
-        # Perform discovery
-        self.logger.debug(f"Cache miss for {serial_number}, performing discovery")
-        devices = self.discover_devices()
+        if device is None:
+            self.logger.debug(f"Cache miss for {serial_number}, performing discovery")
+            with self._search_lock:
+                # Another thread may have completed a search while this one was waiting
+                if self._cache_time < request_time:
+                    self._search(self.DEFAULT_TIMEOUT)
+                device = self._get_cached(serial_number)
         
-        # Search results
-        for device in devices:
-            if device.serial_number == serial_number:
-                return device.ip_address
-        
-        self.logger.debug(f"Serial number {serial_number} not found on network")
-        return None
+        if device is None:
+            self.logger.debug(f"Serial number {serial_number} not found on network")
+            return None
+        return device.ip_address
 
     def _build_search_request(self) -> str:
         """
@@ -286,28 +290,11 @@ class RokuDiscovery:
         
         return None
 
-    def _update_cache(self, devices: List[RokuInfo]) -> None:
-        """
-        Update the device cache.
-        
-        Args:
-            devices: List of discovered devices
-        """
-        self._cache.clear()
-        for device in devices:
-            self._cache[device.serial_number] = device
-        self._cache_time = time.time()
-
-    def _is_cache_valid(self) -> bool:
-        """
-        Check if the cache is still valid.
-        
-        Returns:
-            True if cache is valid
-        """
-        if not self._cache:
-            return False
-        return (time.time() - self._cache_time) < self.CACHE_TIMEOUT
+    def _get_cached(self, serial_number: str) -> Optional[RokuInfo]:
+        """Get a device from the cache, or None if it is missing or the cache has expired."""
+        if time.monotonic() - self._cache_time >= self.CACHE_TIMEOUT:
+            return None
+        return self._cache.get(serial_number)
 
     def forget(self, serial_number: str) -> None:
         """Remove a device from the cache, so that the next lookup searches the network."""
