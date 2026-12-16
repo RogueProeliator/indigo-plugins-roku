@@ -515,26 +515,32 @@ class RokuDevice:
         Returns:
             List of (app_id, version, name) tuples
         """
-        apps = []
-        
         try:
-            response = self._get(f"{self._base_url()}/query/apps")
-            
-            # Parse XML response
-            # Format: <apps><app id="123" version="1.0">App Name</app></apps>
-            # Note: May include subtype and type attributes
-            re_app_parser = re.compile(
-                r'<app id="(\d+)"\s*(?:subtype="[\w]+")?\s*(?:type="[\w]+")?\s*version="([\d\.]+)">(.*?)</app>'
-            )
-            matches = re_app_parser.findall(response.text)
-            
-            for app_id, version, name in matches:
-                apps.append((app_id, version, name))
-                
+            return self._fetch_app_list()
+        except RokuUnreachableError as e:
+            self.logger.warning(f"Could not get the app list from {self.device.name}: {e}")
         except Exception as e:
-            self.logger.error(f"Error retrieving app list: {e}")
+            self.logger.error(f"Error retrieving app list from {self.device.name}: {e}")
         
-        return apps
+        return []
+
+    def _fetch_app_list(self) -> List[Tuple[str, str, str]]:
+        """
+        Request and parse the list of installed apps.
+        
+        Returns:
+            List of (app_id, version, name) tuples
+        """
+        response = self._get(f"{self._base_url()}/query/apps")
+        
+        # Format: <apps><app id="123" type="appl" version="1.0">App Name</app></apps>
+        # TV inputs are listed as well, with IDs such as tvinput.hdmi1
+        root = ET.fromstring(response.content)
+        return [
+            (app.get("id"), app.get("version", ""), (app.text or "").strip() or app.get("id"))
+            for app in root.iter("app")
+            if app.get("id")
+        ]
 
     # endregion
     # ========================================================================
