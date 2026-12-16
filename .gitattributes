@@ -1,9 +1,10 @@
 .github/ export-ignore
 .vscode/ export-ignore
 docs/ export-ignore
+tests/ export-ignore
 .gitattributes export-ignore
 .gitignore export-ignore
 .gitmodules export-ignore
 *.code-workspace export-ignore
-LICENSE.txt export-ignore
+LICENSE export-ignore
 README.md export-ignore
