@@ -69,6 +69,11 @@
 				<TriggerLabel>Is Powered On</TriggerLabel>
 				<ControlPageLabel>Is Powered On</ControlPageLabel>
 			</State>
+			<State id="powerMode">
+				<ValueType>String</ValueType>
+				<TriggerLabel>Power Mode</TriggerLabel>
+				<ControlPageLabel>Power Mode</ControlPageLabel>
+			</State>
 			<State id="serialNumber">
 				<ValueType>String</ValueType>
 				<TriggerLabel>Serial Number</TriggerLabel>
@@ -88,6 +93,11 @@
 				<ValueType>String</ValueType>
 				<TriggerLabel>Current App</TriggerLabel>
 				<ControlPageLabel>Current App</ControlPageLabel>
+			</State>
+			<State id="activeAppId">
+				<ValueType>String</ValueType>
+				<TriggerLabel>Current App ID</TriggerLabel>
+				<ControlPageLabel>Current App ID</ControlPageLabel>
 			</State>
 			<State id="activeTunerChannel">
 				<ValueType>String</ValueType>

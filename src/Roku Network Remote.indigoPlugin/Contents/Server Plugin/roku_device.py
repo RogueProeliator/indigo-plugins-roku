@@ -587,6 +587,12 @@ class RokuDevice:
                     "value": is_powered_on,
                     "uiValue": "On" if is_powered_on else "Off"
                 })
+                
+                # The mode as reported, such as PowerOn, DisplayOff, Ready or Headless
+                states_to_update.append({
+                    "key": "powerMode",
+                    "value": power_mode_elem.text or ""
+                })
             
             # Serial number
             serial_elem = root.find("serial-number")
@@ -653,6 +659,12 @@ class RokuDevice:
                     "key": "activeChannel",
                     "value": app_name
                 })
+                
+                # Matches the ID in the channel icon file names; the Home screen may have none
+                states_to_update.append({
+                    "key": "activeAppId",
+                    "value": app_elem.get("id", "")
+                })
             
             # Screensaver state
             screensaver_elem = root.find("screensaver")
@@ -670,6 +682,7 @@ class RokuDevice:
             self.logger.debug("Failed to parse active-app response")
             self._update_states([
                 {"key": "activeChannel", "value": "-- error --"},
+                {"key": "activeAppId", "value": ""},
                 {"key": "screensaverActive", "value": False}
             ])
         except Exception as e:
@@ -1043,8 +1056,10 @@ class RokuDevice:
         self._clear_device_error()
         self._update_states([
             {"key": "activeChannel", "value": ""},
+            {"key": "activeAppId", "value": ""},
             {"key": "screensaverActive", "value": False},
-            {"key": "isPoweredOn", "value": False, "uiValue": "Disconnected"}
+            {"key": "isPoweredOn", "value": False, "uiValue": "Disconnected"},
+            {"key": "powerMode", "value": "Disconnected"}
         ] + self.EMPTY_MEDIA_STATES)
 
     def _update_states(self, states: List[Dict[str, Any]]) -> None:

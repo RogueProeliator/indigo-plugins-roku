@@ -183,6 +183,9 @@ class Plugin(indigo.PluginBase):
             # Check for and handle property upgrades from old versions
             self._upgrade_device_properties(dev)
             
+            # Add any states that are new in this version, before the device thread updates them
+            dev.stateListOrDisplayStateIdChanged()
+            
             # The device keeps its last known states until the first poll completes. Resetting
             # isPoweredOn here would fire the user's power triggers on every restart.
             
@@ -194,9 +197,6 @@ class Plugin(indigo.PluginBase):
             roku_device = RokuDevice(self, dev)
             self.managed_devices[dev.id] = roku_device
             roku_device.start()
-            
-            # Trigger state list refresh if needed
-            dev.stateListOrDisplayStateIdChanged()
             
             self.logger.debug(f"Device {dev.name} communication started")
             
