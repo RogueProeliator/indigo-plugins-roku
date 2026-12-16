@@ -111,4 +111,17 @@
 			</Field>
 		</ConfigUI>
 	</Action>
+	
+	<Action id="sendArbitraryCommand" uiPath="DeviceActions" deviceFilter="self">
+		<Name>Send Arbitrary Command to Roku</Name>
+		<CallbackMethod>execute_action</CallbackMethod>
+		<ConfigUI>
+			<Field id="commandToSend" type="textfield">
+				<Label>Command:</Label>
+			</Field>
+			<Field id="commandToSendInstructions" type="label" fontSize="small" alignWithControl="true">
+				<Label>Sends any External Control Protocol command, such as /keypress/Home or /query/device-info. The response to a query is shown in the Event Log. Variable and device state substitutions are supported, such as %%v:12345%%.</Label>
+			</Field>
+		</ConfigUI>
+	</Action>
 </Actions>

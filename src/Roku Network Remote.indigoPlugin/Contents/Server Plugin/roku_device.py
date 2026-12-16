@@ -522,12 +522,17 @@ class RokuDevice:
             command = '/' + command
         
         # Determine if this is a GET (query) or POST (command) based on path
-        if '/query/' in command:
+        is_query = command.startswith('/query/')
+        if is_query:
             response = self._get(f"{self._base_url()}{command}")
         else:
             response = self._post(f"{self._base_url()}{command}")
         
         self.logger.info(f"Arbitrary command result: {response.status_code}")
+        
+        # Show what a query returned, except for binary data such as icons
+        if is_query and not response.headers.get("content-type", "").startswith("image/"):
+            self.logger.info(f"Response to {command}:\n{response.text}")
 
     # endregion
     # ========================================================================
