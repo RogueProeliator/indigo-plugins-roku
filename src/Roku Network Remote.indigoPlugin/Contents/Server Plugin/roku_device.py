@@ -18,6 +18,7 @@ import re
 import socket
 import time
 import threading
+import unicodedata
 import urllib.parse
 import xml.etree.ElementTree as ET
 from queue import PriorityQueue
@@ -438,18 +439,21 @@ class RokuDevice:
 
     def _do_keyboard_string(self, text: str) -> None:
         """Execute keyboard string command."""
-        # Filter to valid characters - Roku accepts alphanumeric and some punctuation
-        # The original plugin filtered to lowercase alphanumeric and space
-        validated_text = re.sub(r'[^a-zA-Z\d ]', '', text)
+        # Combine letters with their accents, so that each is sent as a single character, and
+        # drop line breaks and other characters that cannot be typed
+        printable_text = ''.join(
+            char for char in unicodedata.normalize('NFC', text) if char.isprintable()
+        )
         
-        if not validated_text:
-            self.logger.warning(f"No valid characters in text: {text}")
+        if not printable_text:
+            self.logger.warning(f"No text to send to {self.device.name}")
             return
         
-        self.logger.debug(f"Sending keyboard text: {validated_text}")
+        self.logger.debug(f"Sending keyboard text: {printable_text}")
         
-        for char in validated_text:
-            encoded_char = urllib.parse.quote(char)
+        for char in printable_text:
+            # Encode every reserved character, including "/", as UTF-8
+            encoded_char = urllib.parse.quote(char, safe='')
             self._post(f"{self._base_url()}/keypress/Lit_{encoded_char}")
             self._stop_event.wait(self.literal_command_pause)
 

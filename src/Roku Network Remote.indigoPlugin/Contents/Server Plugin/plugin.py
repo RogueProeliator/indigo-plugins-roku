@@ -34,6 +34,19 @@ DEBUG_LEVEL_MAP = {
     "0": logging.INFO,   # Off = normal messages, warnings and errors
     "2": logging.DEBUG   # On = everything
 }
+
+# Settings used by each action
+ACTION_FIELDS = {
+    "remoteButtonToRoku": ("buttonSelect", "repeatCount"),
+    "sendKeyboardString": ("rokuKeyboardText",),
+    "launchChannel": ("rokuAppId", "customAppId"),
+    "tuneToStation": ("rokuTVChannel",),
+    "downloadChannelIcons": ("destinationOverride",),
+    "sendArbitraryCommand": ("commandToSend",)
+}
+
+# Settings that may contain variable (%%v:ID%%) and device state (%%d:ID:state%%) markup
+SUBSTITUTION_FIELDS = ("rokuKeyboardText", "customAppId", "rokuTVChannel", "commandToSend")
 # endregion
 
 
@@ -299,7 +312,6 @@ class Plugin(indigo.PluginBase):
             caller_waiting_for_result: Whether caller is waiting for result
         """
         action_id = action.pluginTypeId
-        props = action.props
         
         self.logger.debug(f"Executing action {action_id} on {dev.name}")
         
@@ -309,8 +321,15 @@ class Plugin(indigo.PluginBase):
         
         roku_device = self.managed_devices[dev.id]
         
-        # Actions run from scripts have not been through the action's settings dialog
-        errors = self._get_action_errors(action_id, props)
+        # Check the settings here as well as in the dialog, because actions run from scripts
+        # skip the dialog, and a variable's value is only known now
+        settings = self._get_action_settings(action_id, action.props)
+        errors = self._get_substitution_errors(settings)
+        if not errors:
+            for field_id in SUBSTITUTION_FIELDS:
+                if field_id in settings:
+                    settings[field_id] = self.substitute(settings[field_id])
+            errors = self._get_action_errors(action_id, settings)
         if errors:
             self.logger.error(
                 f"Action {action_id} was not sent to {dev.name}: {'; '.join(errors.values())}"
@@ -319,29 +338,24 @@ class Plugin(indigo.PluginBase):
         
         try:
             if action_id == "remoteButtonToRoku":
-                button = props.get("buttonSelect", "")
-                repeat_count = int(props.get("repeatCount", "") or "1")
-                roku_device.send_keypress(button, repeat_count)
+                repeat_count = int(settings["repeatCount"] or "1")
+                roku_device.send_keypress(settings["buttonSelect"], repeat_count)
                 
             elif action_id == "sendKeyboardString":
-                text = str(props.get("rokuKeyboardText", ""))
-                roku_device.send_keyboard_string(text)
+                roku_device.send_keyboard_string(settings["rokuKeyboardText"])
                 
             elif action_id == "launchChannel":
-                app_id = str(props.get("rokuAppId", "")).strip()
+                app_id = settings["customAppId"].strip() or settings["rokuAppId"].strip()
                 roku_device.launch_app(app_id)
                 
             elif action_id == "tuneToStation":
-                channel = str(props.get("rokuTVChannel", "")).strip()
-                roku_device.tune_channel(channel)
+                roku_device.tune_channel(settings["rokuTVChannel"].strip())
                 
             elif action_id == "downloadChannelIcons":
-                destination = props.get("destinationOverride", "")
-                roku_device.download_channel_icons(destination)
+                roku_device.download_channel_icons(settings["destinationOverride"])
                 
             elif action_id == "sendArbitraryCommand":
-                command = props.get("commandToSend", "")
-                roku_device.send_arbitrary_command(command)
+                roku_device.send_arbitrary_command(settings["commandToSend"].strip())
                 
             else:
                 self.logger.warning(f"Unknown action: {action_id}")
@@ -427,7 +441,13 @@ class Plugin(indigo.PluginBase):
         Returns:
             Tuple of (valid, values_dict) or (False, values_dict, errors_dict)
         """
-        errors = self._get_action_errors(type_id, values_dict)
+        settings = self._get_action_settings(type_id, values_dict)
+        errors = self._get_substitution_errors(settings)
+        for field_id, message in self._get_action_errors(type_id, settings).items():
+            # The value of a field with markup is not known until the action runs
+            if "%%" not in settings[field_id]:
+                errors[field_id] = message
+        
         if not errors:
             return True, values_dict
         
@@ -438,49 +458,85 @@ class Plugin(indigo.PluginBase):
         return False, values_dict, errors_dict
 
     @staticmethod
-    def _get_action_errors(action_id: str, props: indigo.Dict) -> Dict[str, str]:
+    def _get_action_settings(action_id: str, props: indigo.Dict) -> Dict[str, str]:
+        """
+        Get the settings of an action as text.
+        
+        Args:
+            action_id: Action type ID
+            props: Action properties or dialog values; scripts may leave some out, or pass
+                numbers rather than text
+            
+        Returns:
+            Dictionary of field IDs to values, with a blank value for any missing field
+        """
+        return {
+            field_id: str(props.get(field_id, ""))
+            for field_id in ACTION_FIELDS.get(action_id, ())
+        }
+
+    def _get_substitution_errors(self, settings: Dict[str, str]) -> Dict[str, str]:
+        """
+        Check the variable and device state markup in an action's settings.
+        
+        Args:
+            settings: The action's settings
+            
+        Returns:
+            Dictionary of field IDs to error messages, empty if the markup is valid
+        """
+        errors = {}
+        for field_id in SUBSTITUTION_FIELDS:
+            if "%%" in settings.get(field_id, ""):
+                is_valid, message = self.substitute(settings[field_id], validateOnly=True)
+                if not is_valid:
+                    errors[field_id] = message or "The substitution is not valid"
+        return errors
+
+    @staticmethod
+    def _get_action_errors(action_id: str, settings: Dict[str, str]) -> Dict[str, str]:
         """
         Check the settings of an action.
         
         Args:
             action_id: Action type ID
-            props: The action's settings
+            settings: The action's settings
             
         Returns:
             Dictionary of field IDs to error messages, empty if the settings are valid
         """
-        def value(field_id: str) -> str:
-            # Scripts may pass numbers rather than text
-            return str(props.get(field_id, "")).strip()
-        
         errors = {}
         
         if action_id == "remoteButtonToRoku":
-            if not value("buttonSelect"):
+            if not settings["buttonSelect"].strip():
                 errors["buttonSelect"] = "Please select a button"
             
             # Blank means once
-            repeat_count = value("repeatCount") or "1"
+            repeat_count = settings["repeatCount"].strip() or "1"
             if not repeat_count.isdecimal() or int(repeat_count) < 1:
                 errors["repeatCount"] = "Times to send must be a whole number of 1 or more"
                 
         elif action_id == "sendKeyboardString":
-            # Other characters are not sent to the Roku
-            if not re.search(r'[a-zA-Z\d]', value("rokuKeyboardText")):
-                errors["rokuKeyboardText"] = "Please enter text containing letters or numbers"
+            # A space is valid text to send
+            if not settings["rokuKeyboardText"]:
+                errors["rokuKeyboardText"] = "Please enter the text to send"
                 
         elif action_id == "launchChannel":
-            if not value("rokuAppId"):
-                errors["rokuAppId"] = "Please select an application"
+            if not settings["rokuAppId"].strip() and not settings["customAppId"].strip():
+                errors["rokuAppId"] = "Please select an application or enter its ID"
                 
         elif action_id == "tuneToStation":
-            if not re.fullmatch(r'\d+([.-]\d+)?', value("rokuTVChannel")):
+            if not re.fullmatch(r'\d+([.-]\d+)?', settings["rokuTVChannel"].strip()):
                 errors["rokuTVChannel"] = "Please enter a channel number, such as 5 or 5.1"
                 
         elif action_id == "downloadChannelIcons":
-            destination = value("destinationOverride")
+            destination = settings["destinationOverride"].strip()
             if destination and not os.path.isdir(os.path.expanduser(destination)):
                 errors["destinationOverride"] = "This folder does not exist on the Indigo server"
+                
+        elif action_id == "sendArbitraryCommand":
+            if not settings["commandToSend"].strip():
+                errors["commandToSend"] = "Please enter the command to send"
         
         return errors
 
