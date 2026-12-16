@@ -17,8 +17,9 @@ Rewritten for Indigo 2025.1 without RPFramework dependency.
 import logging
 import os
 import re
+import sys
 import time
-from typing import Dict, Optional, Tuple, List
+from typing import Dict, Tuple, List
 
 import indigo
 
@@ -74,10 +75,6 @@ class Plugin(indigo.PluginBase):
         """
         super().__init__(plugin_id, plugin_display_name, plugin_version, plugin_prefs)
         
-        # Initialization flags
-        self.plugin_is_initializing = True
-        self.plugin_is_shutting_down = False
-        
         # Configure logging
         debug_level_str = str(plugin_prefs.get('debugLevel', '0'))
         if debug_level_str not in DEBUG_LEVEL_MAP:
@@ -96,10 +93,8 @@ class Plugin(indigo.PluginBase):
         
         # UPnP discovery
         self.discovery = RokuDiscovery(self.logger)
-        self.enumerated_roku_devices: List = []
         
         self.logger.debug("Plugin __init__ complete")
-        self.plugin_is_initializing = False
 
     # endregion
     # ========================================================================
@@ -115,8 +110,6 @@ class Plugin(indigo.PluginBase):
         - Verifying Indigo version compatibility
         - Starting background services
         """
-        import sys
-        
         # Log startup banner
         self.logger.info(f"{'=' * 28} Initializing Plugin {'=' * 28}")
         self.logger.info(f"{'Plugin Name:':<30} {self.pluginDisplayName}")
@@ -136,7 +129,6 @@ class Plugin(indigo.PluginBase):
         Clean up any resources, stop threads, etc.
         """
         self.logger.info("Plugin shutting down...")
-        self.plugin_is_shutting_down = True
         
         # Tell all device threads to stop first, so that the waits below overlap
         roku_devices = list(self.managed_devices.items())
@@ -391,7 +383,7 @@ class Plugin(indigo.PluginBase):
         elif any(char.isspace() for char in http_address):
             errors_dict["httpAddress"] = "The address may not contain spaces"
         elif "." in http_address and http_address.replace(".", "").isdigit() \
-                and not self.is_ip_v4_valid(http_address):
+                and not RokuDevice.is_valid_ip(http_address):
             errors_dict["httpAddress"] = "Please enter a valid IP address, such as 192.168.1.50"
         
         # Validate update interval
@@ -593,13 +585,13 @@ class Plugin(indigo.PluginBase):
         
         try:
             # Perform UPnP discovery
-            self.enumerated_roku_devices = self.discovery.discover_devices(timeout=5)
+            discovered_devices = self.discovery.discover_devices(timeout=5)
             
             # Add manual entry option (use placeholder ID - Indigo requires non-empty IDs)
             menu_items.append(("MANUAL_ENTRY", "-- Manual Entry Below --"))
             
             # Add discovered devices
-            for roku_device in self.enumerated_roku_devices:
+            for roku_device in discovered_devices:
                 serial = roku_device.serial_number
                 ip = roku_device.ip_address
                 menu_items.append((serial, f"Serial #{serial} (Currently {ip})"))
@@ -845,23 +837,6 @@ class Plugin(indigo.PluginBase):
         # Check time since the last attempt finished
         elapsed = time.monotonic() - roku_device.last_update_time
         return elapsed >= update_interval
-
-    @staticmethod
-    def is_ip_v4_valid(address: str) -> bool:
-        """
-        Check if address is a valid IPv4 address.
-        
-        Args:
-            address: Address string to check
-            
-        Returns:
-            True if valid IPv4 address
-        """
-        pattern = r'^(\d{1,3}\.){3}\d{1,3}$'
-        if re.match(pattern, address):
-            parts = address.split('.')
-            return all(0 <= int(part) <= 255 for part in parts)
-        return False
 
     # endregion
     # ========================================================================

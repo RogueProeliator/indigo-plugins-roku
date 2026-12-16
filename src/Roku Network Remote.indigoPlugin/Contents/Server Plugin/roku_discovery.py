@@ -200,8 +200,8 @@ class RokuDiscovery:
             # Extract headers
             headers = self._parse_headers(response_text)
             
-            location = headers.get('location', headers.get('LOCATION', ''))
-            usn = headers.get('usn', headers.get('USN', ''))
+            location = headers.get('location', '')
+            usn = headers.get('usn', '')
             
             if not location or not usn:
                 return None
@@ -236,7 +236,7 @@ class RokuDiscovery:
             response_text: Raw HTTP response
             
         Returns:
-            Dictionary of header names to values
+            Dictionary of lowercase header names to values
         """
         headers = {}
         lines = response_text.split('\r\n')

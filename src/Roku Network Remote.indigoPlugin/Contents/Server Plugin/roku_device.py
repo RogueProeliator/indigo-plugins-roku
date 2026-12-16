@@ -972,7 +972,7 @@ class RokuDevice:
         Returns:
             Tuple of (ip_address, port) or None if not found
         """
-        if self._is_valid_ip(self._address):
+        if self.is_valid_ip(self._address):
             return (self._address, self.ROKU_PORT)
         
         if not self._resolved_ip:
@@ -1036,7 +1036,7 @@ class RokuDevice:
         return not address.isalnum()
 
     @staticmethod
-    def _is_valid_ip(address: str) -> bool:
+    def is_valid_ip(address: str) -> bool:
         """
         Check if address is a valid IPv4 address.
         
