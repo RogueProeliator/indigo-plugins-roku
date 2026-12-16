@@ -29,9 +29,8 @@ LOG_FORMAT = '%(asctime)s.%(msecs)03d\t%(levelname)-10s\t%(name)s.%(funcName)-28
 
 # Debug level mapping from plugin prefs to Python logging levels
 DEBUG_LEVEL_MAP = {
-    "0": logging.WARNING,  # Off = minimal logging
-    "1": logging.INFO,     # Low = info level
-    "2": logging.DEBUG     # High = debug level
+    "0": logging.INFO,   # Off = normal messages, warnings and errors
+    "2": logging.DEBUG   # On = everything
 }
 # endregion
 
@@ -66,7 +65,11 @@ class Plugin(indigo.PluginBase):
         
         # Configure logging
         debug_level_str = str(plugin_prefs.get('debugLevel', '0'))
-        self.debug_level = DEBUG_LEVEL_MAP.get(debug_level_str, logging.WARNING)
+        if debug_level_str not in DEBUG_LEVEL_MAP:
+            # The former "Low" level logged the same messages that "Off" does now
+            debug_level_str = "0"
+            self.pluginPrefs['debugLevel'] = debug_level_str
+        self.debug_level = DEBUG_LEVEL_MAP[debug_level_str]
 
         self.plugin_file_handler.setFormatter(
             logging.Formatter(fmt=LOG_FORMAT, datefmt='%Y-%m-%d %H:%M:%S')
@@ -417,7 +420,7 @@ class Plugin(indigo.PluginBase):
         if not user_cancelled:
             # Update debug level
             debug_level_str = str(values_dict.get('debugLevel', '0'))
-            self.debug_level = DEBUG_LEVEL_MAP.get(debug_level_str, logging.WARNING)
+            self.debug_level = DEBUG_LEVEL_MAP.get(debug_level_str, logging.INFO)
             self.indigo_log_handler.setLevel(self.debug_level)
             
             self.logger.info("Plugin preferences saved")
@@ -579,7 +582,7 @@ class Plugin(indigo.PluginBase):
     def toggle_debug_enabled(self) -> None:
         """Toggle debug logging on/off."""
         if self.debug_level == logging.DEBUG:
-            self.debug_level = logging.WARNING
+            self.debug_level = logging.INFO
             self.indigo_log_handler.setLevel(self.debug_level)
             self.pluginPrefs["debugLevel"] = "0"
             indigo.server.log("Debug logging disabled")

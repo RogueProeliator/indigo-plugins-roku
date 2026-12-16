@@ -107,7 +107,7 @@ class RokuDiscovery:
                         # Check for duplicate
                         if not any(d.serial_number == roku_info.serial_number for d in devices):
                             devices.append(roku_info)
-                            self.logger.info(
+                            self.logger.debug(
                                 f"Found Roku: {roku_info.serial_number} at {roku_info.ip_address}"
                             )
                             
