@@ -15,6 +15,8 @@ Rewritten for Indigo 2025.1 without RPFramework dependency.
 
 # region Python Imports
 import logging
+import os
+import re
 import time
 from typing import Dict, Optional, Tuple, List
 
@@ -307,6 +309,14 @@ class Plugin(indigo.PluginBase):
         
         roku_device = self.managed_devices[dev.id]
         
+        # Actions run from scripts have not been through the action's settings dialog
+        errors = self._get_action_errors(action_id, props)
+        if errors:
+            self.logger.error(
+                f"Action {action_id} was not sent to {dev.name}: {'; '.join(errors.values())}"
+            )
+            return
+        
         try:
             if action_id == "remoteButtonToRoku":
                 button = props.get("buttonSelect", "")
@@ -314,15 +324,15 @@ class Plugin(indigo.PluginBase):
                 roku_device.send_keypress(button, repeat_count)
                 
             elif action_id == "sendKeyboardString":
-                text = props.get("rokuKeyboardText", "")
+                text = str(props.get("rokuKeyboardText", ""))
                 roku_device.send_keyboard_string(text)
                 
             elif action_id == "launchChannel":
-                app_id = props.get("rokuAppId", "")
+                app_id = str(props.get("rokuAppId", "")).strip()
                 roku_device.launch_app(app_id)
                 
             elif action_id == "tuneToStation":
-                channel = props.get("rokuTVChannel", "")
+                channel = str(props.get("rokuTVChannel", "")).strip()
                 roku_device.tune_channel(channel)
                 
             elif action_id == "downloadChannelIcons":
@@ -403,6 +413,76 @@ class Plugin(indigo.PluginBase):
         values_dict["address"] = http_address
         
         return True, values_dict
+
+    def validateActionConfigUi(self, values_dict: indigo.Dict,
+                               type_id: str, dev_id: int) -> Tuple[bool, indigo.Dict]:
+        """
+        Validate action configuration.
+        
+        Args:
+            values_dict: Dialog values
+            type_id: Action type ID
+            dev_id: ID of the device the action is for
+            
+        Returns:
+            Tuple of (valid, values_dict) or (False, values_dict, errors_dict)
+        """
+        errors = self._get_action_errors(type_id, values_dict)
+        if not errors:
+            return True, values_dict
+        
+        errors_dict = indigo.Dict()
+        for field_id, message in errors.items():
+            errors_dict[field_id] = message
+        errors_dict["showAlertText"] = "Please correct the highlighted errors."
+        return False, values_dict, errors_dict
+
+    @staticmethod
+    def _get_action_errors(action_id: str, props: indigo.Dict) -> Dict[str, str]:
+        """
+        Check the settings of an action.
+        
+        Args:
+            action_id: Action type ID
+            props: The action's settings
+            
+        Returns:
+            Dictionary of field IDs to error messages, empty if the settings are valid
+        """
+        def value(field_id: str) -> str:
+            # Scripts may pass numbers rather than text
+            return str(props.get(field_id, "")).strip()
+        
+        errors = {}
+        
+        if action_id == "remoteButtonToRoku":
+            if not value("buttonSelect"):
+                errors["buttonSelect"] = "Please select a button"
+            
+            # Blank means once
+            repeat_count = value("repeatCount") or "1"
+            if not repeat_count.isdecimal() or int(repeat_count) < 1:
+                errors["repeatCount"] = "Times to send must be a whole number of 1 or more"
+                
+        elif action_id == "sendKeyboardString":
+            # Other characters are not sent to the Roku
+            if not re.search(r'[a-zA-Z\d]', value("rokuKeyboardText")):
+                errors["rokuKeyboardText"] = "Please enter text containing letters or numbers"
+                
+        elif action_id == "launchChannel":
+            if not value("rokuAppId"):
+                errors["rokuAppId"] = "Please select an application"
+                
+        elif action_id == "tuneToStation":
+            if not re.fullmatch(r'\d+([.-]\d+)?', value("rokuTVChannel")):
+                errors["rokuTVChannel"] = "Please enter a channel number, such as 5 or 5.1"
+                
+        elif action_id == "downloadChannelIcons":
+            destination = value("destinationOverride")
+            if destination and not os.path.isdir(os.path.expanduser(destination)):
+                errors["destinationOverride"] = "This folder does not exist on the Indigo server"
+        
+        return errors
 
     def validatePrefsConfigUi(self, values_dict: indigo.Dict) -> Tuple[bool, indigo.Dict]:
         """
@@ -716,7 +796,6 @@ class Plugin(indigo.PluginBase):
         Returns:
             True if valid IPv4 address
         """
-        import re
         pattern = r'^(\d{1,3}\.){3}\d{1,3}$'
         if re.match(pattern, address):
             parts = address.split('.')
