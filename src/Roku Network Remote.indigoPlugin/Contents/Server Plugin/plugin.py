@@ -123,8 +123,12 @@ class Plugin(indigo.PluginBase):
         self.logger.info("Plugin shutting down...")
         self.plugin_is_shutting_down = True
         
-        # Stop all device threads
-        for dev_id, roku_device in self.managed_devices.items():
+        # Tell all device threads to stop first, so that the waits below overlap
+        roku_devices = list(self.managed_devices.items())
+        for _dev_id, roku_device in roku_devices:
+            roku_device.request_stop()
+        
+        for dev_id, roku_device in roku_devices:
             try:
                 roku_device.stop()
             except Exception as e:
@@ -179,6 +183,10 @@ class Plugin(indigo.PluginBase):
             
             # The device keeps its last known states until the first poll completes. Resetting
             # isPoweredOn here would fire the user's power triggers on every restart.
+            
+            # Make sure that two threads never control the same Roku
+            if dev.id in self.managed_devices:
+                self.managed_devices.pop(dev.id).stop()
             
             # Create device manager instance
             roku_device = RokuDevice(self, dev)
@@ -693,8 +701,8 @@ class Plugin(indigo.PluginBase):
         if update_interval <= 0:
             return False  # Polling disabled
         
-        # Check time since last update
-        elapsed = time.time() - roku_device.last_update_time
+        # Check time since the last attempt finished
+        elapsed = time.monotonic() - roku_device.last_update_time
         return elapsed >= update_interval
 
     @staticmethod

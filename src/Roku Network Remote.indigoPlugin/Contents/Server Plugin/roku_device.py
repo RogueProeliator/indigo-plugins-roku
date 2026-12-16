@@ -12,6 +12,7 @@ https://developer.roku.com/docs/developer-program/debugging/external-control-api
 """
 
 # region Python Imports
+import itertools
 import os
 import re
 import socket
@@ -19,7 +20,7 @@ import time
 import threading
 import urllib.parse
 import xml.etree.ElementTree as ET
-from queue import Queue, Empty
+from queue import PriorityQueue
 from typing import Optional, Tuple, List, Dict, Set, Any, TYPE_CHECKING
 from dataclasses import dataclass
 from enum import Enum
@@ -101,6 +102,11 @@ class RokuDevice:
     # request is common on Wi-Fi and must not fire "power turned off" triggers.
     OFFLINE_THRESHOLD = 3
 
+    # Queue priorities - commands run before any waiting status update
+    PRIORITY_STOP = 0
+    PRIORITY_COMMAND = 1
+    PRIORITY_STATUS_UPDATE = 2
+
     # Minimum time between network searches for a serial number. A search takes several
     # seconds, during which this device's other commands have to wait.
     SEARCH_INTERVAL = 60
@@ -140,13 +146,21 @@ class RokuDevice:
         self.literal_command_pause = float(device.pluginProps.get('rokuLiteralCommandPause', '0.05'))
         
         # Threading infrastructure
-        self.queue: Queue = Queue()
+        # Queue entries are (priority, sequence, command); the sequence number keeps
+        # commands of equal priority in the order they were sent
+        self.queue: PriorityQueue = PriorityQueue()
+        self._queue_sequence = itertools.count()
         self.thread: Optional[threading.Thread] = None
-        self._stop_thread = False
+        self._stop_event = threading.Event()
+        
+        # A slow or offline Roku must not build up a backlog of status updates, so only
+        # one may be waiting or running at a time
+        self._status_update_lock = threading.Lock()
+        self._status_update_pending = False
         
         # Status tracking
         self.bad_calls = 0
-        self.last_update_time: float = 0
+        self.last_update_time: float = 0  # time.monotonic() when the last attempt finished
         self._is_offline = False
         self._error_shown = False  # True while the device shows an error state in Indigo
         self._failed_queries: Set[str] = set()  # Queries whose failure was already logged
@@ -162,7 +176,6 @@ class RokuDevice:
     # ========================================================================
     def start(self) -> None:
         """Start the device communication thread."""
-        self._stop_thread = False
         self.thread = threading.Thread(
             target=self._process_queue,
             name=f"Roku-{self.device.id}",
@@ -174,33 +187,37 @@ class RokuDevice:
         # Queue an initial status update
         self.queue_status_update()
 
+    def request_stop(self) -> None:
+        """
+        Tell the device communication thread to stop, without waiting for it.
+        
+        A network request in progress cannot be interrupted, but nothing is sent and no
+        device state is changed once this returns.
+        """
+        self._stop_event.set()
+        
+        # Wake up the thread if it is waiting for a command
+        self._enqueue(self.PRIORITY_STOP, None)
+
     def stop(self) -> None:
         """Stop the device communication thread."""
-        self._stop_thread = True
-        
-        # Add a None command to wake up the thread
-        self.queue.put(None)
+        self.request_stop()
         
         if self.thread and self.thread.is_alive():
             self.thread.join(timeout=2.0)
             
         self.logger.debug(f"Device thread stopped for {self.device.name}")
 
+    def _enqueue(self, priority: int, command: Optional[Command]) -> None:
+        """Add a command to the queue."""
+        self.queue.put((priority, next(self._queue_sequence), command))
+
     def _process_queue(self) -> None:
         """Main thread loop - processes commands from queue."""
-        while not self._stop_thread:
-            try:
-                command = self.queue.get(timeout=0.5)
-                
-                if command is None:
-                    continue
-                
+        while not self._stop_event.is_set():
+            _priority, _sequence, command = self.queue.get()
+            if command is not None and not self._stop_event.is_set():
                 self._execute_command(command)
-                
-            except Empty:
-                continue
-            except Exception as e:
-                self.logger.error(f"Error processing queue for {self.device.name}: {e}")
 
     def _execute_command(self, command: Command) -> None:
         """
@@ -246,6 +263,12 @@ class RokuDevice:
             self.logger.error(
                 f"Error executing {command.description} for {self.device.name}: {e}"
             )
+        finally:
+            if command.command_type == CommandType.STATUS_UPDATE:
+                # Count failed attempts too, so that an offline Roku is polled at the
+                # normal interval
+                self.last_update_time = time.monotonic()
+                self._status_update_pending = False
 
     # endregion
     # ========================================================================
@@ -254,8 +277,13 @@ class RokuDevice:
     # region Public Command Methods
     # ========================================================================
     def queue_status_update(self) -> None:
-        """Queue a status update command."""
-        self.queue.put(Command(CommandType.STATUS_UPDATE))
+        """Queue a status update, unless one is already waiting or running."""
+        with self._status_update_lock:
+            if self._status_update_pending:
+                return
+            self._status_update_pending = True
+        
+        self._enqueue(self.PRIORITY_STATUS_UPDATE, Command(CommandType.STATUS_UPDATE))
 
     def send_keypress(self, key: str, repeat_count: int = 1) -> None:
         """
@@ -265,7 +293,7 @@ class RokuDevice:
             key: The key to press (e.g., 'Home', 'Select', 'Up')
             repeat_count: Number of times to repeat the keypress
         """
-        self.queue.put(Command(
+        self._enqueue(self.PRIORITY_COMMAND, Command(
             CommandType.KEYPRESS,
             payload=(key, repeat_count)
         ))
@@ -278,7 +306,7 @@ class RokuDevice:
         Args:
             text: The text to send as keypresses
         """
-        self.queue.put(Command(
+        self._enqueue(self.PRIORITY_COMMAND, Command(
             CommandType.KEYBOARD_STRING,
             payload=text
         ))
@@ -291,7 +319,7 @@ class RokuDevice:
         Args:
             app_id: The Roku app ID to launch
         """
-        self.queue.put(Command(
+        self._enqueue(self.PRIORITY_COMMAND, Command(
             CommandType.LAUNCH_APP,
             payload=app_id
         ))
@@ -304,7 +332,7 @@ class RokuDevice:
         Args:
             channel: The channel number to tune to
         """
-        self.queue.put(Command(
+        self._enqueue(self.PRIORITY_COMMAND, Command(
             CommandType.TUNE_CHANNEL,
             payload=channel
         ))
@@ -317,7 +345,7 @@ class RokuDevice:
         Args:
             destination: Directory path to save icons
         """
-        self.queue.put(Command(
+        self._enqueue(self.PRIORITY_COMMAND, Command(
             CommandType.DOWNLOAD_ICONS,
             payload=destination
         ))
@@ -330,7 +358,7 @@ class RokuDevice:
         Args:
             command: The raw command path (e.g., '/keypress/Home')
         """
-        self.queue.put(Command(
+        self._enqueue(self.PRIORITY_COMMAND, Command(
             CommandType.ARBITRARY,
             payload=command
         ))
@@ -365,8 +393,6 @@ class RokuDevice:
         media_player = self._query("media-player")
         if media_player is not None:
             self._parse_media_player(media_player)
-
-        self.last_update_time = time.time()
 
     def _query(self, name: str) -> Optional[str]:
         """
@@ -406,8 +432,9 @@ class RokuDevice:
             self._post(f"{self._base_url()}/keypress/{key}")
             self.logger.debug(f"Keypress {key} sent successfully")
 
+            # Returns early if the device is stopped, in which case the next request is refused
             if i < repeat_count - 1:
-                time.sleep(self.ir_command_pause)
+                self._stop_event.wait(self.ir_command_pause)
 
     def _do_keyboard_string(self, text: str) -> None:
         """Execute keyboard string command."""
@@ -424,7 +451,7 @@ class RokuDevice:
         for char in validated_text:
             encoded_char = urllib.parse.quote(char)
             self._post(f"{self._base_url()}/keypress/Lit_{encoded_char}")
-            time.sleep(self.literal_command_pause)
+            self._stop_event.wait(self.literal_command_pause)
 
     def _do_launch_app(self, app_id: str) -> None:
         """Execute app launch command."""
@@ -851,6 +878,9 @@ class RokuDevice:
             RokuUnreachableError: If the Roku did not answer
             RokuHttpError: If the Roku answered with an error status
         """
+        if self._stop_event.is_set():
+            raise RokuUnreachableError("communication with the device was stopped")
+        
         self.logger.debug(f"HTTP {method}: {url}")
         try:
             response = requests.request(method, url, timeout=self.DEFAULT_TIMEOUT)
@@ -991,9 +1021,15 @@ class RokuDevice:
         if self._is_offline:
             self._is_offline = False
             self.logger.info(f"Connection restored to {self.device.name}")
+            
+            # Replace the disconnected states, even if periodic updates are turned off
+            self.queue_status_update()
 
     def _record_failure(self) -> None:
         """Note that the Roku did not answer, and mark it disconnected after repeated failures."""
+        if self._stop_event.is_set():
+            return
+        
         self.bad_calls += 1
         self._forget_address()
 
@@ -1013,11 +1049,13 @@ class RokuDevice:
 
     def _update_states(self, states: List[Dict[str, Any]]) -> None:
         """Update device states on the Indigo server."""
-        self.device.updateStatesOnServer(states)
+        # A request may finish after the device was stopped
+        if not self._stop_event.is_set():
+            self.device.updateStatesOnServer(states)
 
     def _show_device_error(self, message: str) -> None:
         """Show an error on the device in Indigo without changing its last known states."""
-        if not self._error_shown:
+        if not self._error_shown and not self._stop_event.is_set():
             self._error_shown = True
             self.device.setErrorStateOnServer(message)
 
