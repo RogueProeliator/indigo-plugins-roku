@@ -14,7 +14,6 @@ https://developer.roku.com/docs/developer-program/debugging/external-control-api
 # region Python Imports
 import os
 import re
-import shutil
 import socket
 import time
 import threading
@@ -439,51 +438,40 @@ class RokuDevice:
 
     def _do_download_icons(self, destination: str) -> None:
         """Execute channel icon download command."""
-        base_url = self._base_url()
+        # Use the Control Page images folder if no destination is specified
+        destination = os.path.expanduser(destination.strip()) or os.path.join(
+            indigo.server.getInstallFolderPath(),
+            "Web Assets/images/controls/static"
+        )
+        if not os.path.isdir(destination):
+            self.logger.error(f"Cannot download channel icons; folder not found: {destination}")
+            return
         
-        # Use default destination if not specified
-        if not destination:
-            destination = os.path.join(
-                indigo.server.getInstallFolderPath(),
-                "IndigoWebServer/images/controls/static"
-            )
+        apps = self._fetch_app_list()
+        saved_count = 0
         
-        # Get app list
-        apps = self.get_app_list()
-        
-        for app_id, version, name in apps:
-            icon_file = None
+        for app_id, _version, name in apps:
             try:
                 self.logger.debug(f"Downloading icon for {name} ({app_id})")
+                response = self._get(f"{self._base_url()}/query/icon/{app_id}")
                 
-                response = requests.get(
-                    f"{base_url}/query/icon/{app_id}",
-                    stream=True,
-                    timeout=10
-                )
+                # Content type is, for example, "image/png"
+                content_type = response.headers.get("content-type", "image/png")
+                extension = content_type.split(";")[0].strip().replace("image/", "")
+                # Both values come from the network, so keep path separators out of the name
+                filename = re.sub(r'[^\w.-]', '_', f"RokuChannelIcon_{app_id}.{extension}")
+                filepath = os.path.join(destination, filename)
                 
-                if response.status_code == 200:
-                    content_type = response.headers.get("content-type", "image/png")
-                    extension = content_type.replace("image/", "")
-                    filename = f"RokuChannelIcon_{app_id}.{extension}"
-                    filepath = os.path.join(destination, filename)
-                    
-                    with open(filepath, "wb") as icon_file:
-                        response.raw.decode_content = True
-                        shutil.copyfileobj(response.raw, icon_file)
-                    
-                    self.logger.debug(f"Saved icon to {filepath}")
-                else:
-                    self.logger.warning(f"Failed to download icon for {name}: HTTP {response.status_code}")
-                    
-            except Exception as e:
-                self.logger.error(f"Error downloading icon for {name}: {e}")
-            finally:
-                if icon_file is not None:
-                    try:
-                        icon_file.close()
-                    except:
-                        pass
+                with open(filepath, "wb") as icon_file:
+                    icon_file.write(response.content)
+                
+                saved_count += 1
+                self.logger.debug(f"Saved icon to {filepath}")
+                
+            except (RokuHttpError, OSError) as e:
+                self.logger.warning(f"Failed to download icon for {name}: {e}")
+        
+        self.logger.info(f"Saved {saved_count} of {len(apps)} channel icons to {destination}")
 
     def _do_arbitrary_command(self, command: str) -> None:
         """Execute arbitrary command."""
