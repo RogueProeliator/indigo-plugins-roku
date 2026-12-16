@@ -353,6 +353,11 @@ class Plugin(indigo.PluginBase):
         http_address = values_dict.get("httpAddress", "").strip()
         if not http_address:
             errors_dict["httpAddress"] = "Please enter an IP address or select a device"
+        elif any(char.isspace() for char in http_address):
+            errors_dict["httpAddress"] = "The address may not contain spaces"
+        elif "." in http_address and http_address.replace(".", "").isdigit() \
+                and not self.is_ip_v4_valid(http_address):
+            errors_dict["httpAddress"] = "Please enter a valid IP address, such as 192.168.1.50"
         
         # Validate update interval
         try:
@@ -382,7 +387,8 @@ class Plugin(indigo.PluginBase):
             errors_dict["showAlertText"] = "Please correct the highlighted errors."
             return False, values_dict, errors_dict
         
-        # Set the address field for display
+        # Save the address without stray spaces, and copy it to the address field for display
+        values_dict["httpAddress"] = http_address
         values_dict["address"] = http_address
         
         return True, values_dict

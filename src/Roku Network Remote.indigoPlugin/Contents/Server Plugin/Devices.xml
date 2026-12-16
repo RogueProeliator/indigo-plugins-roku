@@ -11,7 +11,7 @@
 			</Field>
 			<Field id="instructionSeparator2" type="separator" />
 			<Field id="rokuSelectionInstructions" type="label" fontSize="small">
-				<Label>Please select a Roku from those found on the network. If your Roku is not found or you would prefer to save a set IP address for the device, manually enter the IP address in the field provided.</Label>
+				<Label>Please select a Roku from those found on the network. If your Roku is not found or you would prefer to save a set IP address for the device, manually enter the IP address or hostname in the field provided. Enter a hostname in full, such as living-room.local, since a single word is taken to be a Roku serial number.</Label>
 			</Field>
 			<Field id="upnpEnumeratedDevices" type="menu">
 				<Label>Devices Found:</Label>

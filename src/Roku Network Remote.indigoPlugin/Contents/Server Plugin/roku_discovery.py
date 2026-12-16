@@ -309,10 +309,9 @@ class RokuDiscovery:
             return False
         return (time.time() - self._cache_time) < self.CACHE_TIMEOUT
 
-    def clear_cache(self) -> None:
-        """Clear the device cache."""
-        self._cache.clear()
-        self._cache_time = 0
+    def forget(self, serial_number: str) -> None:
+        """Remove a device from the cache, so that the next lookup searches the network."""
+        self._cache.pop(serial_number, None)
 
 
 # ============================================================================

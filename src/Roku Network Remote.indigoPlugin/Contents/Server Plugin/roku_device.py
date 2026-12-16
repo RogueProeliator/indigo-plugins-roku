@@ -15,6 +15,7 @@ https://developer.roku.com/docs/developer-program/debugging/external-control-api
 import os
 import re
 import shutil
+import socket
 import time
 import threading
 import urllib.parse
@@ -101,6 +102,10 @@ class RokuDevice:
     # request is common on Wi-Fi and must not fire "power turned off" triggers.
     OFFLINE_THRESHOLD = 3
 
+    # Minimum time between network searches for a serial number. A search takes several
+    # seconds, during which this device's other commands have to wait.
+    SEARCH_INTERVAL = 60
+
     # Media states to apply when nothing is known to be playing
     EMPTY_MEDIA_STATES = [
         {"key": "mediaPlayerState", "value": "close"},
@@ -125,9 +130,11 @@ class RokuDevice:
         self.device = device
         self.logger = plugin.logger
         
-        # Address configuration - can be IP or serial number
-        self._address = device.pluginProps.get('httpAddress', '')
-        self._cached_ip: str = ''
+        # Address configuration - can be an IP address, hostname or serial number
+        self._address = device.pluginProps.get('httpAddress', '').strip()
+        self._resolved_ip = ''  # IP currently in use for a hostname or serial number
+        self._last_known_ip = device.states.get('lastDiscoveredIPAddress', '')
+        self._next_search_time: float = 0
         
         # Command timing configuration
         self.ir_command_pause = float(device.pluginProps.get('rokuIRCommandPause', '0.3'))
@@ -891,55 +898,74 @@ class RokuDevice:
         """
         Get the IP address and port for the Roku device.
         
-        If the configured address is a serial number, resolves it to an IP
-        using UPnP discovery.
+        A hostname or serial number is resolved to an IP address, which is then kept
+        until the Roku stops answering on it.
         
         Returns:
             Tuple of (ip_address, port) or None if not found
         """
-        self.logger.debug(f"IP address requested for Roku Device: {self._address}")
-        
-        # Check if address is an IP
         if self._is_valid_ip(self._address):
             return (self._address, self.ROKU_PORT)
         
-        # Otherwise, treat as serial number and resolve via UPnP
-        ip_address = self._obtain_ip_from_serial(self._address)
-        if ip_address:
-            return (ip_address, self.ROKU_PORT)
+        if not self._resolved_ip:
+            if self._is_hostname(self._address):
+                self._resolved_ip = self._resolve_hostname()
+            else:
+                self._resolved_ip = self._resolve_serial_number()
         
-        return None
+        if not self._resolved_ip:
+            return None
+        return (self._resolved_ip, self.ROKU_PORT)
 
-    def _obtain_ip_from_serial(self, serial_number: str) -> Optional[str]:
+    def _resolve_hostname(self) -> str:
         """
-        Resolve a Roku serial number to an IP address via UPnP discovery.
+        Look up the configured hostname.
         
-        Args:
-            serial_number: The Roku device serial number
-            
+        Requests are sent to the IP address rather than the hostname because a Roku may
+        refuse requests that are addressed to a name.
+        
         Returns:
-            IP address string or None
+            IP address, or an empty string if the lookup failed
         """
-        # Check cache first
-        if self._cached_ip:
-            return self._cached_ip
+        try:
+            return socket.gethostbyname(self._address)
+        except (OSError, UnicodeError) as e:
+            self.logger.debug(f"Could not look up {self._address}: {e}")
+            return ''
+
+    def _resolve_serial_number(self) -> str:
+        """
+        Find the configured serial number on the network.
         
-        # Use the plugin's discovery module
-        ip_address = self.host_plugin.discovery.resolve_serial_to_ip(serial_number)
+        Returns:
+            The current IP address, the last known one if the Roku did not answer the
+            search, or an empty string if it has never been found
+        """
+        if time.monotonic() >= self._next_search_time:
+            ip_address = self.host_plugin.discovery.resolve_serial_to_ip(self._address)
+            self._next_search_time = time.monotonic() + self.SEARCH_INTERVAL
+            
+            if ip_address:
+                self.logger.debug(f"Found IP address {ip_address} for serial #{self._address}")
+                self._last_known_ip = ip_address
+                self._update_states([{"key": "lastDiscoveredIPAddress", "value": ip_address}])
         
-        if ip_address:
-            self.logger.debug(f"Found IP address {ip_address} for serial #{serial_number}")
-            self._cached_ip = ip_address
-            self._update_states([{"key": "lastDiscoveredIPAddress", "value": ip_address}])
-            return ip_address
+        return self._last_known_ip
+
+    def _forget_address(self) -> None:
+        """Forget a resolved IP address, in case the Roku has been given a new one."""
+        if self._resolved_ip:
+            self._resolved_ip = ''
+            self.host_plugin.discovery.forget(self._address)
+
+    @staticmethod
+    def _is_hostname(address: str) -> bool:
+        """
+        Check if a non-IP address is a hostname rather than a Roku serial number.
         
-        # Try last known IP address as fallback
-        last_known = self.device.states.get("lastDiscoveredIPAddress", "")
-        if last_known:
-            self.logger.debug(f"Using last known IP address: {last_known}")
-            return last_known
-        
-        return None
+        Serial numbers contain only letters and digits.
+        """
+        return not address.isalnum()
 
     @staticmethod
     def _is_valid_ip(address: str) -> bool:
@@ -975,6 +1001,7 @@ class RokuDevice:
     def _record_failure(self) -> None:
         """Note that the Roku did not answer, and mark it disconnected after repeated failures."""
         self.bad_calls += 1
+        self._forget_address()
 
         if self.bad_calls < self.OFFLINE_THRESHOLD or self._is_offline:
             return
@@ -1005,11 +1032,6 @@ class RokuDevice:
         if self._error_shown:
             self._error_shown = False
             self.device.setErrorStateOnServer(None)
-
-    def clear_cached_ip(self) -> None:
-        """Clear the cached IP address, forcing re-discovery."""
-        self._cached_ip = ''
-        self.host_plugin.discovery.clear_cache()
 
     # endregion
     # ========================================================================
